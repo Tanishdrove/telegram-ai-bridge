@@ -9,6 +9,9 @@ in your project folder, streams progress back and replies with the result.
 - Windows, macOS and Linux, with auto-start scripts for each
 - Declarative `backends.json` — add a new AI CLI without touching code
 - Live progress with a **Cancel** button, FIFO prompt queue, project bookmarks
+- Replies rendered with Telegram formatting (code blocks, inline code, bold, headings)
+- One conversation per project and backend: switching projects back and forth keeps `--continue`
+- Safe **plan mode** for read-only analysis, one-tap **Git Diff**, scheduled prompts with `/every`
 - Send photos, files and voice notes; download results with `/get`
 - Allowlist + one-time pairing code + optional `ALLOWED_ROOTS` path jail
 
@@ -79,8 +82,8 @@ Run `telegram-ai-bridge --list-backends` to see which are installed.
    If you chose pairing, send `/pair <code>` to your bot. You're the only allowed user from then on.
 
 The home folder defaults to the current directory; override with `--home <dir>` or
-`TELEGRAM_AI_BRIDGE_HOME`. It holds `.env`, `projects.json`, an optional `backends.json`,
-`inbox/` (uploads) and `bridge.log`.
+`TELEGRAM_AI_BRIDGE_HOME`. It holds `.env`, `projects.json`, `schedules.json`, an optional
+`backends.json`, `inbox/` (uploads) and `bridge.log`.
 
 ### Configuration (`.env`)
 
@@ -93,6 +96,7 @@ The home folder defaults to the current directory; override with `--home <dir>` 
 | `WORKSPACE_DIR` | `.` | Starting working directory (relative to the home folder) |
 | `ALLOWED_ROOTS` | empty | Comma-separated folders `/cd`, `/project` and `/get` may use |
 | `COMMAND_TIMEOUT_SEC` | `1800` | Kill a run after this many seconds |
+| `HOST_LABEL` | empty | Prefix replies and status with `[<label>] ` to tell several machines apart |
 | `TRANSCRIBE_API_URL` / `_KEY` / `_MODEL` | empty / empty / `whisper-1` | OpenAI-compatible speech-to-text endpoint for voice notes |
 
 Real environment variables override `.env`. See [`.env.example`](.env.example).
@@ -104,8 +108,12 @@ Real environment variables override `.env`. See [`.env.example`](.env.example).
 | `/start`, `/help` | Show help and quick-action buttons |
 | `/status` | Backend, working directory, allowed roots, running task, queue, last run |
 | `/backends` | List backends, whether each is on PATH; tap to switch |
-| `/backend <name>` | Switch backend (starts a fresh session) |
-| `/new` | Start a fresh conversation |
+| `/backend <name>` | Switch backend |
+| `/new` | Start a fresh conversation for the current project and backend |
+| `/mode plan` / `/mode edit` | Read-only planning (`plan_args`) or file edits (`edit_args`); also the **Mode** button |
+| `/diff` | `git status -s` and `git diff --stat` of the working directory, plus the diff (attached as `changes.diff` if long); also the **Git Diff** button |
+| `/every <minutes> <prompt>` | Queue a prompt every N minutes (minimum 1) |
+| `/schedules` / `/unschedule <id>` | List / remove scheduled prompts |
 | `/cancel` | Kill the running task (whole process tree) |
 | `/queue` / `/clearqueue` | Show / drop pending prompts |
 | `/projects` | List bookmarks as buttons |
@@ -121,6 +129,14 @@ Any other text is a prompt. Prompts sent while a task runs are queued (FIFO).
 [`faster-whisper`](https://github.com/SYSTRAN/faster-whisper) package
 (`pip install faster-whisper`), or the `whisper` CLI. Long output arrives as a summary plus a
 Markdown file.
+
+**Sessions** are tracked per working directory *and* backend: after a successful run, the next
+prompt in that same project on that same backend continues the conversation, even if you switch
+to `/project B` and later return to `/project A`. `/new` only resets the current pair.
+
+**Scheduled prompts** are stored in `schedules.json`, survive restarts, and are added to the normal
+queue. They run in whichever project, backend and mode is active when they fire. A schedule is
+skipped while an identical prompt is still waiting in the queue.
 
 ## Adding a custom backend
 
@@ -144,6 +160,9 @@ Add an entry to `backends.json` — either the repo copy, or a `backends.json` i
 - `"output_parser": "stream-json"` understands Claude-Code-style NDJSON events and shows live
   tool use; `"text"` relays stdout as-is.
 - `continue_args` are appended after a successful run so the next prompt continues the conversation.
+- `edit_args` / `plan_args` (optional) are appended in `/mode edit` / `/mode plan`. The `claude`
+  and `agy` presets use them for their permission modes. Backends without `plan_args` run with
+  their plain `args` in plan mode, so plan mode is only read-only if the CLI supports it.
 
 Then `telegram-ai-bridge --list-backends` and `/backend my-llm`. See [CONTRIBUTING.md](CONTRIBUTING.md).
 
@@ -206,7 +225,8 @@ Bot:      Running on claude (0s)...   [Cancel]
           Running on claude (12s) — Running pytest...
           ...
           Fixed 1 failing assertion in tests/test_auth.py. All 42 tests pass.
-          [New Session] [Switch Backend] [Projects] [Status]
+          [New Session] [Switch Backend] [Mode: Edit]
+          [Git Diff] [Projects] [Queue] [Status]
 
 You:      /get pytest-report.txt
 Bot:      (attaches pytest-report.txt)

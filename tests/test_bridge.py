@@ -30,7 +30,7 @@ class TempHome(unittest.TestCase):
         cfg = bridge.parse_config({**TOKEN_ENV, **env}, self.backends, self.home)
         b = bridge.Bridge(cfg, self.backends)
         self.sent = []
-        b.tg.send = lambda chat_id, text, markup=None: self.sent.append(text)
+        b.tg.send = lambda chat_id, text, markup=None, **_: self.sent.append(text)
         return b
 
 
@@ -283,7 +283,7 @@ class PairingTests(TempHome):
         cfg = bridge.parse_config(env, self.backends, self.home)
         b = bridge.Bridge(cfg, self.backends)
         self.sent = []
-        b.tg.send = lambda chat_id, text, markup=None: self.sent.append(text)
+        b.tg.send = lambda chat_id, text, markup=None, **_: self.sent.append(text)
         return b
 
     @staticmethod
@@ -344,12 +344,208 @@ class ProcessTests(unittest.TestCase):
             cfg = bridge.parse_config({**TOKEN_ENV, "DEFAULT_BACKEND": "fake"}, backends, home)
             b = bridge.Bridge(cfg, backends)
             sent = []
-            b.tg.send = lambda chat_id, text, markup=None: sent.append(text) or {"message_id": 1}
+            b.tg.send = lambda chat_id, text, markup=None, **_: sent.append(text) or {"message_id": 1}
             b.tg.edit = lambda *a, **k: None
             b.run_prompt(1, "hello")
             self.assertIn("got: hello", sent[-1])
             self.assertIn("[fake | exit 0]", sent[-1])
             self.assertTrue(b.continue_session)
+
+
+class MarkdownHtmlTests(unittest.TestCase):
+    md = staticmethod(bridge.markdown_to_telegram_html)
+
+    def test_escapes_plain_text(self):
+        self.assertEqual(self.md("a < b && c > d"), "a &lt; b &amp;&amp; c &gt; d")
+
+    def test_code_fence_inline_bold_heading(self):
+        self.assertEqual(self.md("```python\nif a < b:\n    x = '**no**'\n```"),
+                         "<pre><code>if a &lt; b:\n    x = '**no**'</code></pre>")
+        self.assertEqual(self.md("```ls -la```"), "<pre><code>ls -la</code></pre>")
+        self.assertEqual(self.md("run `rm <x>` now"), "run <code>rm &lt;x&gt;</code> now")
+        self.assertEqual(self.md("a **bold & b** c"), "a <b>bold &amp; b</b> c")
+        self.assertEqual(self.md("# Title\n## Sub ##\nbody #not"), "<b>Title</b>\n<b>Sub</b>\nbody #not")
+
+    def test_unclosed_and_odd_markup_stays_literal(self):
+        self.assertEqual(self.md("```\nopen fence <tag>"), "```\nopen fence &lt;tag&gt;")
+        self.assertEqual(self.md("a ** b ** and `x"), "a ** b ** and `x")
+        self.assertEqual(self.md(""), "")
+
+
+class TelegramFormattingTests(unittest.TestCase):
+    def setUp(self):
+        self.tg = bridge.Telegram("t")
+        self.calls = []
+
+    def fake_call(self, reject_html):
+        def call(method, timeout=60, **params):
+            self.calls.append(params)
+            if reject_html and params.get("parse_mode") == "HTML":
+                raise bridge.TelegramError("Bad Request: can't parse entities", code=400)
+            return {"message_id": 7}
+        return call
+
+    def test_send_html(self):
+        self.tg.call = self.fake_call(reject_html=False)
+        self.assertEqual(self.tg.send(1, "**hi**", parse_mode="HTML"), {"message_id": 7})
+        self.assertEqual(self.calls, [{"chat_id": 1, "text": "<b>hi</b>", "parse_mode": "HTML"}])
+
+    def test_send_falls_back_to_plain_on_400(self):
+        self.tg.call = self.fake_call(reject_html=True)
+        self.tg.send(1, "**hi**", markup={"k": 1}, parse_mode="HTML")
+        self.assertEqual(self.calls[-1], {"chat_id": 1, "text": "**hi**", "reply_markup": {"k": 1}})
+
+    def test_edit_fallback_and_plain_default(self):
+        self.tg.call = self.fake_call(reject_html=True)
+        self.tg.edit(1, 2, "`x`", parse_mode="HTML")
+        self.assertEqual(self.calls[-1], {"chat_id": 1, "message_id": 2, "text": "`x`"})
+        self.calls.clear()
+        self.tg.send(1, "**hi**")  # no parse_mode: a single plain call
+        self.assertEqual(self.calls, [{"chat_id": 1, "text": "**hi**"}])
+
+    def test_other_errors_not_swallowed(self):
+        def call(method, timeout=60, **params):
+            raise bridge.TelegramError("Forbidden", code=403)
+        self.tg.call = call
+        with self.assertRaises(bridge.TelegramError):
+            self.tg.call_text("sendMessage", {"chat_id": 1, "text": "x"}, "HTML")
+
+
+class FeatureTests(TempHome):
+    def test_per_project_sessions(self):
+        a, c = self.home / "a", self.home / "c"
+        a.mkdir()
+        c.mkdir()
+        b = self.make_bridge()
+        b.cmd_cd(1, str(a))
+        b.continue_session = True          # as after a successful run
+        b.cmd_cd(1, str(c))
+        self.assertFalse(b.continue_session)
+        self.assertIn("fresh session", self.sent[-1])
+        b.cmd_cd(1, str(a))
+        self.assertTrue(b.continue_session)
+        self.assertIn("Continuing", self.sent[-1])
+        b.cmd_backend(1, "agy")            # sessions are per backend too
+        self.assertFalse(b.continue_session)
+        b.cmd_backend(1, "claude")
+        self.assertTrue(b.continue_session)
+        b.cmd_cd(1, str(c))
+        b.continue_session = True
+        b.cmd_cd(1, str(a))
+        b.cmd_new(1, "")                   # resets only the active pair
+        self.assertFalse(b.continue_session)
+        self.assertEqual(b.sessions, {(str(c), "claude")})
+
+    def test_run_records_session_for_its_own_project(self):
+        b = self.make_bridge()
+        other = self.home / "other"
+        other.mkdir()
+        b.tg.edit = lambda *a, **k: None
+
+        class Proc:
+            stdout, returncode, pid, stdin = iter(()), 0, 1, mock.Mock()
+
+            def wait(self):
+                b.cwd = other              # user switches project mid-run
+        with mock.patch.object(bridge.subprocess, "Popen", return_value=Proc()):
+            b.run_prompt(1, "hi")
+        self.assertEqual(b.sessions, {(str(self.home), "claude")})
+
+    def test_host_label(self):
+        self.assertEqual(bridge.parse_config(TOKEN_ENV, self.backends, self.home)["host_label"], "")
+        b = self.make_bridge(HOST_LABEL="laptop")
+        b.reply(1, "claude", "done", "exit 0")
+        self.assertTrue(self.sent[-1].startswith("[laptop] [claude | exit 0]"), self.sent[-1])
+        b.cmd_status(1, "")
+        self.assertTrue(self.sent[-1].startswith("[laptop] Backend:"))
+        self.make_bridge().reply(1, "claude", "done", "exit 0")
+        self.assertTrue(self.sent[-1].startswith("[claude | exit 0]"))
+
+    def test_mode_args(self):
+        claude, agy, gemini = self.backends["claude"], self.backends["agy"], self.backends["gemini"]
+        argv, _ = bridge.build_command(claude, "hi", True, mode="plan")
+        self.assertEqual(argv[-3:], ["--permission-mode", "plan", "--continue"])
+        self.assertNotIn("acceptEdits", argv)
+        argv, _ = bridge.build_command(claude, "hi")
+        self.assertEqual(argv[-2:], ["--permission-mode", "acceptEdits"])
+        self.assertEqual(bridge.build_command(agy, "hi", mode="plan")[0][-2:], ["--mode", "plan"])
+        self.assertEqual(bridge.build_command(agy, "hi")[0][-2:], ["--mode", "accept-edits"])
+        self.assertEqual(bridge.build_command(gemini, "hi", mode="plan")[0][1:], ["-p", "hi"])
+        with self.assertRaises(ValueError):
+            bridge.parse_backends({"x": {"command": "x", "args": ["{prompt}"], "plan_args": "--plan"}})
+
+    def test_mode_command_and_toggle(self):
+        b = self.make_bridge()
+        b.cmd_mode(1, "PLAN")
+        self.assertEqual(b.mode, "plan")
+        b.cmd_mode(1, "bogus")
+        self.assertEqual(b.mode, "plan")
+        self.assertIn("Usage", self.sent[-1])
+        b.tg.call = lambda *a, **k: None
+        b.handle_callback({"id": "q", "from": {"id": 1}, "message": {"chat": {"id": 1}}, "data": "mode"})
+        self.assertEqual(b.mode, "edit")
+        b.backend = "gemini"
+        b.cmd_mode(1, "plan")
+        self.assertIn("no plan_args", self.sent[-1])
+        labels = [btn["text"] for row in bridge.actions_kb("plan")["inline_keyboard"] for btn in row]
+        self.assertIn("Mode: Plan", labels)
+        self.assertIn("Git Diff", labels)
+
+    def git(self, *args):
+        subprocess.run(["git", "-c", "user.name=t", "-c", "user.email=t@example.com", *args],
+                       cwd=self.home, check=True, capture_output=True)
+
+    @mock.patch.dict(os.environ)
+    def test_diff(self):
+        os.environ["GIT_CEILING_DIRECTORIES"] = str(self.home.parent)  # temp dir may sit inside a repo
+        b = self.make_bridge()
+        b.cmd_diff(1, "")
+        self.assertIn("Not a git repository", self.sent[-1])
+        self.git("init", "-q")
+        (self.home / "f.txt").write_text("one\n", encoding="utf-8")
+        self.git("add", "f.txt")
+        self.git("commit", "-qm", "init")
+        b.cmd_diff(1, "")
+        self.assertIn("(clean)", self.sent[-1])
+        (self.home / "f.txt").write_text("two\n", encoding="utf-8")
+        b.cmd_diff(1, "")
+        self.assertIn("+two", self.sent[-1])
+        self.assertIn("1 file changed", self.sent[-1])
+        (self.home / "f.txt").write_text("x" * 5000 + "\n", encoding="utf-8")
+        with mock.patch.object(b.tg, "send_file") as send_file:
+            b.cmd_diff(1, "")
+        self.assertNotIn("xxxx", self.sent[-1])
+        self.assertEqual(send_file.call_args[0][1], "changes.diff")
+        self.assertIn(b"+xxxx", send_file.call_args[0][2])
+
+    def test_schedules_persist_and_fire(self):
+        b = self.make_bridge()
+        for bad in ("", "0 hi", "x hi", "5", "-1 hi"):
+            b.cmd_every(1, bad)
+            self.assertIn("Usage", self.sent[-1])
+        b.cmd_every(1, "5 check the build")
+        b.cmd_every(1, "1 ping")
+        saved = bridge.load_schedules(self.home / "schedules.json")
+        self.assertEqual([(s["id"], s["minutes"], s["prompt"]) for s in saved],
+                         [(1, 5, "check the build"), (2, 1, "ping")])
+        b2 = self.make_bridge()                     # survives a restart
+        b2.cmd_schedules(1, "")
+        self.assertIn("#1 every 5 min", self.sent[-1])
+        now = time.time()
+        self.assertEqual(b2.run_due_schedules(now), 0)
+        self.assertEqual(b2.run_due_schedules(now + 61), 1)
+        self.assertEqual(b2.queue.get_nowait(), (1, "ping"))
+        self.assertEqual(b2.run_due_schedules(now + 100), 0)  # ping re-armed to now+121
+        self.assertEqual(b2.run_due_schedules(now + 301), 2)
+        self.assertEqual([b2.queue.get_nowait()[1] for _ in range(2)], ["check the build", "ping"])
+        self.assertEqual(b2.run_due_schedules(now + 1000), 2)
+        self.assertEqual(b2.run_due_schedules(now + 2000), 0)  # both still queued: no duplicates
+        self.assertEqual(b2.queue.qsize(), 2)
+        b2.cmd_unschedule(1, "#1")
+        self.assertIn("Removed schedule #1", self.sent[-1])
+        b2.cmd_unschedule(1, "9")
+        self.assertIn("No schedule", self.sent[-1])
+        self.assertEqual([s["id"] for s in bridge.load_schedules(self.home / "schedules.json")], [2])
 
 
 class InitWizardTests(TempHome):
@@ -394,7 +590,8 @@ class NoPersonalDataTests(unittest.TestCase):
                                       "Ad" + "min")]
         for path in ROOT.rglob("*"):
             rel = path.relative_to(ROOT)
-            if (not path.is_file() or path.name in (".env", "projects.json", "LICENSE") or path.suffix == ".log"
+            if (not path.is_file() or path.name in (".env", "projects.json", "schedules.json", "LICENSE")
+                    or path.suffix == ".log"
                     or any(part in (".git", "__pycache__", "inbox", "build", "dist")
                            or part.endswith(".egg-info") for part in rel.parts)):
                 continue  # git-ignored runtime files may legitimately hold local paths

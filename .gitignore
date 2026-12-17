@@ -2,6 +2,7 @@
 *.log
 inbox/
 projects.json
+schedules.json
 __pycache__/
 dist/
 build/

@@ -22,6 +22,7 @@ Most CLIs need no code at all — just an entry in `backends.json`:
 | `command` | Executable name (looked up on `PATH`) or an absolute path. |
 | `args` | Arguments. `{prompt}` is replaced with the user's message. |
 | `continue_args` | Appended when continuing the previous conversation. `[]` = every prompt is fresh. |
+| `edit_args` / `plan_args` | Optional. Appended in `/mode edit` / `/mode plan` (e.g. the CLI's permission mode). |
 | `input_mode` | `"arg"`: prompt substituted into `args` (needs a `{prompt}` placeholder). `"stdin"`: prompt piped on stdin (safest for quoting). |
 | `output_parser` | `"stream-json"`: NDJSON events (Claude Code style) with live progress. `"text"`: plain stdout. |
 

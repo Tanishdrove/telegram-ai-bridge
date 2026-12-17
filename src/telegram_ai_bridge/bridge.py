@@ -10,6 +10,7 @@ backends.json, so adding a new CLI needs no code changes.
 """
 
 import hmac
+import html
 import json
 import logging
 import os
@@ -62,11 +63,18 @@ def grid(names, prefix: str, per_row: int = 3) -> dict:
                                 for i in range(0, len(names), per_row)]}
 
 
-ACTIONS_KB = {"inline_keyboard": [
-    [button("New Session", "new"), button("Backends", "backends")],
-    [button("Projects", "projects"), button("Queue", "queue"), button("Status", "status")],
-]}
+def actions_kb(mode: str = "edit") -> dict:
+    return {"inline_keyboard": [
+        [button("New Session", "new"), button("Switch Backend", "backends"),
+         button(f"Mode: {mode.title()}", "mode")],
+        [button("Git Diff", "diff"), button("Projects", "projects"),
+         button("Queue", "queue"), button("Status", "status")],
+    ]}
+
+
 CANCEL_KB = {"inline_keyboard": [[button("Cancel", "cancel")]]}
+MODES = ("edit", "plan")
+SCHEDULER_TICK = 20       # seconds between scheduler checks
 
 
 # --------------------------------------------------------------------------- config
@@ -119,10 +127,11 @@ def parse_backends(data) -> dict:
             raise ValueError(f"backend name {name!r} must match {NAME_RE.pattern}")
         if not isinstance(spec, dict) or not isinstance(spec.get("command"), str) or not spec["command"]:
             raise ValueError(f"backend {name}: 'command' must be a non-empty string")
-        args, cont = spec.get("args", []), spec.get("continue_args", [])
-        for key, val in (("args", args), ("continue_args", cont)):
+        lists = {k: spec.get(k, []) for k in ("args", "continue_args", "edit_args", "plan_args")}
+        for key, val in lists.items():
             if not isinstance(val, list) or not all(isinstance(a, str) for a in val):
                 raise ValueError(f"backend {name}: '{key}' must be a list of strings")
+        args = lists["args"]
         mode = spec.get("input_mode", "arg")
         parser = spec.get("output_parser", "text")
         if mode not in INPUT_MODES:
@@ -131,8 +140,7 @@ def parse_backends(data) -> dict:
             raise ValueError(f"backend {name}: output_parser must be one of {OUTPUT_PARSERS}")
         if mode == "arg" and not any("{prompt}" in a for a in args):
             raise ValueError(f"backend {name}: input_mode 'arg' needs a '{{prompt}}' placeholder in args")
-        out[name] = {"command": spec["command"], "args": args, "continue_args": cont,
-                     "input_mode": mode, "output_parser": parser}
+        out[name] = {"command": spec["command"], **lists, "input_mode": mode, "output_parser": parser}
     return out
 
 
@@ -209,6 +217,7 @@ def parse_config(env: dict, backends: dict, home: Path) -> dict:
         "transcribe_url": get("TRANSCRIBE_API_URL"),
         "transcribe_key": get("TRANSCRIBE_API_KEY"),
         "transcribe_model": get("TRANSCRIBE_MODEL", "whisper-1"),
+        "host_label": get("HOST_LABEL"),
     }
 
 
@@ -222,6 +231,15 @@ def load_projects(path: Path, workspace: Path) -> dict:
 
 def save_projects(projects: dict, path: Path) -> None:
     path.write_text(json.dumps(projects, indent=2) + "\n", encoding="utf-8")
+
+
+def load_schedules(path: Path) -> list:
+    """[{id, chat_id, minutes, prompt, next}]; a missing file means no schedules."""
+    return json.loads(path.read_text(encoding="utf-8")) if path.is_file() else []
+
+
+def save_schedules(schedules: list, path: Path) -> None:
+    path.write_text(json.dumps(schedules, indent=2) + "\n", encoding="utf-8")
 
 
 def generate_pairing_code() -> str:
@@ -286,8 +304,8 @@ def kill_tree(proc: subprocess.Popen, grace: float = 5.0) -> None:
         pass
 
 
-def build_command(spec: dict, prompt: str, continue_session: bool = False) -> tuple:
-    """Return (argv, stdin_text) for a backend spec from backends.json."""
+def build_command(spec: dict, prompt: str, continue_session: bool = False, mode: str = "edit") -> tuple:
+    """Return (argv, stdin_text) for a backend spec; mode adds edit_args or plan_args (if any)."""
     exe = shutil.which(spec["command"]) or spec["command"]
     if spec["input_mode"] == "arg":
         if exe.lower().endswith((".cmd", ".bat")) and CMD_META & set(prompt):
@@ -297,6 +315,7 @@ def build_command(spec: dict, prompt: str, continue_session: bool = False) -> tu
         args = [a.replace("{prompt}", prompt) for a in spec["args"]]
     else:
         args = list(spec["args"])
+    args += spec.get(f"{mode}_args", [])
     if continue_session:
         args += spec["continue_args"]
     return [exe, *args], (prompt if spec["input_mode"] == "stdin" else None)
@@ -334,6 +353,33 @@ def drain_queue(q: queue.Queue) -> int:
         except queue.Empty:
             return n
         n += 1
+
+
+MD_TOKEN_RE = re.compile(r"```(?:[^\n`]*\n)?(.*?)```|`([^`\n]+)`", re.S)
+MD_BOLD_RE = re.compile(r"\*\*(?=\S)(.+?)(?<=\S)\*\*")
+MD_HEADING_RE = re.compile(r"^#{1,6}[ \t]+(.+?)[ \t#]*$", re.M)
+
+
+def markdown_to_telegram_html(text: str) -> str:
+    """Render the common AI Markdown subset (fences, `code`, **bold**, # headings) as Telegram HTML.
+
+    Everything else is HTML-escaped, so the result is always well-formed; an unclosed fence
+    (e.g. split across chunks) simply stays literal text.
+    """
+    def prose(s: str) -> str:
+        s = html.escape(s, quote=False)
+        return MD_HEADING_RE.sub(r"<b>\1</b>", MD_BOLD_RE.sub(r"<b>\1</b>", s))
+
+    out, pos = [], 0
+    for m in MD_TOKEN_RE.finditer(text):
+        out.append(prose(text[pos:m.start()]))
+        if m.group(2) is None:
+            out.append(f"<pre><code>{html.escape(m.group(1).rstrip(chr(10)), quote=False)}</code></pre>")
+        else:
+            out.append(f"<code>{html.escape(m.group(2), quote=False)}</code>")
+        pos = m.end()
+    out.append(prose(text[pos:]))
+    return "".join(out)
 
 
 def snippet(text: str, limit: int = 300) -> str:
@@ -423,9 +469,10 @@ def make_parser(name: str):
 # --------------------------------------------------------------------------- telegram
 
 class TelegramError(RuntimeError):
-    def __init__(self, message: str, retry_after=None):
+    def __init__(self, message: str, retry_after=None, code=None):
         super().__init__(message)
         self.retry_after = retry_after
+        self.code = code
 
 
 class Telegram:
@@ -444,18 +491,35 @@ class Telegram:
             try:
                 body = json.loads(e.read().decode("utf-8"))
             except ValueError:
-                raise TelegramError(f"{method} HTTP {e.code}") from None
+                raise TelegramError(f"{method} HTTP {e.code}", code=e.code) from None
         if not body.get("ok"):
             raise TelegramError(f"{method} failed: {body.get('description')}",
-                                (body.get("parameters") or {}).get("retry_after"))
+                                (body.get("parameters") or {}).get("retry_after"), body.get("error_code"))
         return body["result"]
 
     def call(self, method: str, timeout: int = 60, **params):
         """POST JSON to a Bot API method and return its `result`."""
         return self._post(method, json.dumps(params).encode("utf-8"), "application/json", timeout)
 
-    def send(self, chat_id: int, text: str, markup: dict = None):
-        """Send text in safe chunks; markup goes on the last chunk. Returns last message or None."""
+    def call_text(self, method: str, params: dict, parse_mode=None, timeout: int = 60):
+        """Call a text method; with parse_mode="HTML" render params["text"] from Markdown and
+        resend it as plain text if Telegram rejects the formatting (HTTP 400)."""
+        if parse_mode == "HTML":
+            try:
+                return self.call(method, timeout=timeout, **{
+                    **params, "parse_mode": "HTML", "text": markdown_to_telegram_html(params["text"])})
+            except TelegramError as e:
+                if e.code != 400 or "not modified" in str(e):
+                    raise
+                log.info("%s rejected HTML (%s); resending as plain text", method, e)
+        return self.call(method, timeout=timeout, **params)
+
+    def send(self, chat_id: int, text: str, markup: dict = None, parse_mode: str = None):
+        """Send text in safe chunks; markup goes on the last chunk. Returns last message or None.
+
+        parse_mode="HTML" treats text as Markdown and renders each chunk separately, so a
+        chunk boundary can never leave an open tag.
+        """
         parts = chunk_text(text)
         last = None
         for i, part in enumerate(parts):
@@ -464,7 +528,7 @@ class Telegram:
                 params["reply_markup"] = markup
             for attempt in (1, 2):
                 try:
-                    last = self.call("sendMessage", **params)
+                    last = self.call_text("sendMessage", params, parse_mode)
                     break
                 except TelegramError as e:
                     if e.retry_after and attempt == 1:
@@ -477,13 +541,13 @@ class Telegram:
                     break
         return last
 
-    def edit(self, chat_id: int, message_id: int, text: str, markup: dict = None) -> None:
+    def edit(self, chat_id: int, message_id: int, text: str, markup: dict = None, parse_mode: str = None) -> None:
         """Edit a message in place; raises TelegramError (caller decides on retry_after)."""
         params = {"chat_id": chat_id, "message_id": message_id, "text": text[:MSG_LIMIT]}
         if markup:
             params["reply_markup"] = markup
         try:
-            self.call("editMessageText", timeout=20, **params)
+            self.call_text("editMessageText", params, parse_mode, timeout=20)
         except TelegramError as e:
             if "not modified" not in str(e):
                 raise
@@ -565,7 +629,11 @@ class Bridge:
         self.tg = Telegram(cfg["token"])
         self.backend = cfg["backend"]
         self.cwd = cfg["workspace"]
-        self.continue_session = False
+        self.sessions = set()          # (cwd, backend) pairs whose next prompt continues the CLI session
+        self.mode = "edit"
+        self.tag = f"[{cfg['host_label']}] " if cfg.get("host_label") else ""
+        self.schedules_file = self.home / "schedules.json"
+        self.sched_lock = threading.Lock()
         self.pairing_attempts = 0
         self.proc = None
         self.kill_reason = None        # "cancelled" / "timeout" for the active run
@@ -577,6 +645,23 @@ class Bridge:
 
     def projects(self) -> dict:
         return load_projects(self.projects_file, self.cfg["workspace"])
+
+    @property
+    def continue_session(self) -> bool:
+        """Whether the active (cwd, backend) pair continues its previous CLI session."""
+        return (str(self.cwd), self.backend) in self.sessions
+
+    @continue_session.setter
+    def continue_session(self, value: bool) -> None:
+        key = (str(self.cwd), self.backend)
+        if value:
+            self.sessions.add(key)
+        else:
+            self.sessions.discard(key)
+
+    def session_note(self) -> str:
+        return "Continuing this project's previous session." if self.continue_session \
+            else "Next prompt starts a fresh session."
 
     # ---- pairing / auth
 
@@ -599,7 +684,7 @@ class Bridge:
         update_env_file(self.env_file, {"ALLOWED_TELEGRAM_USER_IDS": str(uid), "PAIRING_CODE": None})
         os.environ.pop("PAIRING_CODE", None)
         log.info("Paired Telegram user id=%s username=%s", uid, user.get("username"))
-        self.tg.send(chat_id, f"Paired! Your user ID {uid} is now the only allowed user.", ACTIONS_KB)
+        self.tg.send(chat_id, f"Paired! Your user ID {uid} is now the only allowed user.", actions_kb(self.mode))
 
     def authorized(self, user: dict, what: str) -> bool:
         if user.get("id") in self.cfg["allowed"]:
@@ -661,6 +746,8 @@ class Bridge:
                 "/cancel": self.cmd_cancel, "/cd": self.cmd_cd, "/get": self.cmd_get,
                 "/projects": self.cmd_projects, "/project": self.cmd_project,
                 "/queue": self.cmd_queue, "/clearqueue": self.cmd_clearqueue,
+                "/diff": self.cmd_diff, "/mode": self.cmd_mode, "/every": self.cmd_every,
+                "/schedules": self.cmd_schedules, "/unschedule": self.cmd_unschedule,
             }.get(cmd)
             if handler:
                 handler(chat_id, arg.strip())
@@ -689,6 +776,8 @@ class Bridge:
             handler = {
                 "new": self.cmd_new, "status": self.cmd_status, "projects": self.cmd_projects,
                 "backends": self.cmd_backends, "queue": self.cmd_queue, "cancel": self.cmd_cancel,
+                "diff": self.cmd_diff,
+                "mode": lambda c, _: self.cmd_mode(c, "plan" if self.mode == "edit" else "edit"),
             }.get(data)
             if handler:
                 handler(chat_id, "")
@@ -729,12 +818,15 @@ class Bridge:
 
     def cmd_help(self, chat_id, _arg):
         self.tg.send(chat_id, (
-            "Telegram AI bridge\n"
-            f"Backend: {self.backend}\nWorkspace: {self.cwd}\n\n"
+            f"{self.tag}Telegram AI bridge\n"
+            f"Backend: {self.backend}\nWorkspace: {self.cwd}\nMode: {self.mode}\n\n"
             "Commands:\n"
             "/status - backend, workspace, running task, queue\n"
-            "/backends - list AI CLIs; /backend <name> - switch (fresh session)\n"
-            "/new - start a fresh conversation\n"
+            "/backends - list AI CLIs; /backend <name> - switch\n"
+            "/new - fresh conversation for this project + backend\n"
+            "/mode plan|edit - read-only planning or file edits\n"
+            "/diff - git status and diff of the working directory\n"
+            "/every <minutes> <prompt> - repeat a prompt; /schedules; /unschedule <id>\n"
             "/cancel - stop the running task\n"
             "/queue - show pending prompts; /clearqueue - drop them\n"
             "/cd <path> - change working directory\n"
@@ -742,7 +834,7 @@ class Bridge:
             "/project add <name> <path> - save a bookmark\n"
             "/get <path> - download a file (<= 50 MB)\n"
             "Text, photos, files and voice notes are sent as prompts."
-        ), ACTIONS_KB)
+        ), actions_kb(self.mode))
 
     def cmd_status(self, chat_id, _arg):
         running = f"yes - {self.current[:80]!r}" if self.running else "no"
@@ -752,10 +844,11 @@ class Bridge:
         else:
             session = "yes" if self.continue_session else "no (fresh)"
         self.tg.send(chat_id, (
-            f"Backend: {self.backend}\nWorkspace: {self.cwd}\nAllowed roots: {roots}\n"
-            f"Running: {running}\nQueued: {self.queue.qsize()}\n"
+            f"{self.tag}Backend: {self.backend}\nWorkspace: {self.cwd}\nAllowed roots: {roots}\n"
+            f"Mode: {self.mode}\nRunning: {running}\nQueued: {self.queue.qsize()}\n"
+            f"Schedules: {len(load_schedules(self.schedules_file))}\n"
             f"Continue session: {session}\nLast run: {self.last_run}"
-        ), ACTIONS_KB)
+        ), actions_kb(self.mode))
 
     def cmd_backends(self, chat_id, _arg):
         lines = [f"{'*' if n == self.backend else '-'} {n} ({s['command']}): "
@@ -771,13 +864,107 @@ class Bridge:
         if arg not in self.backends:
             self.tg.send(chat_id, f"Unknown backend {arg!r}. Available: {', '.join(self.backends)}")
             return
-        self.backend = arg
-        self.continue_session = False  # --continue would resume the other CLI's history
-        self.tg.send(chat_id, f"Backend set to {self.backend}. Next prompt starts a fresh session.")
+        self.backend = arg  # sessions are keyed by (cwd, backend), so each CLI keeps its own history
+        self.tg.send(chat_id, f"Backend set to {self.backend}. {self.session_note()}")
 
     def cmd_new(self, chat_id, _arg):
         self.continue_session = False
-        self.tg.send(chat_id, "Next prompt starts a fresh session.")
+        self.tg.send(chat_id, f"Next prompt starts a fresh {self.backend} session in {self.cwd}.")
+
+    def cmd_mode(self, chat_id, arg):
+        arg = arg.lower()
+        if arg not in MODES:
+            self.tg.send(chat_id, f"Mode: {self.mode}. Usage: /mode plan | /mode edit", actions_kb(self.mode))
+            return
+        self.mode = arg
+        note = ""
+        if arg == "plan" and not self.backends[self.backend]["plan_args"]:
+            note = f"\nNote: {self.backend} has no plan_args, so it still runs with its default args."
+        self.tg.send(chat_id, f"Mode set to {arg}.{note}", actions_kb(self.mode))
+
+    def git(self, *args) -> subprocess.CompletedProcess:
+        return subprocess.run(["git", *args], cwd=self.cwd, capture_output=True, text=True,
+                              encoding="utf-8", errors="replace", timeout=30, **popen_kwargs())
+
+    def cmd_diff(self, chat_id, _arg):
+        try:
+            status = self.git("status", "-s")
+            if status.returncode != 0:
+                self.tg.send(chat_id, f"{self.tag}Not a git repository: {self.cwd}")
+                return
+            stat, full = self.git("diff", "--stat").stdout.strip(), self.git("diff").stdout
+        except (OSError, subprocess.TimeoutExpired) as e:
+            self.tg.send(chat_id, f"git failed: {e}")
+            return
+        text = (f"{self.tag}git status in {self.cwd}:\n```\n{status.stdout.rstrip() or '(clean)'}\n```\n"
+                + (f"```\n{stat}\n```\n" if stat else ""))
+        small = full and len(full) <= MSG_LIMIT
+        if small:
+            text += f"```diff\n{full.rstrip()}\n```"
+        self.tg.send(chat_id, text, actions_kb(self.mode), parse_mode="HTML")
+        if full and not small:
+            self.tg.send_file(chat_id, "changes.diff", full.encode("utf-8"), caption=f"git diff in {self.cwd}")
+
+    # ---- schedules
+
+    def cmd_every(self, chat_id, arg):
+        minutes, _, prompt = arg.partition(" ")
+        if not minutes.isdigit() or int(minutes) < 1 or not prompt.strip():
+            self.tg.send(chat_id, "Usage: /every <minutes> <prompt> (minimum 1 minute)")
+            return
+        with self.sched_lock:
+            schedules = load_schedules(self.schedules_file)
+            sid = max((s["id"] for s in schedules), default=0) + 1
+            schedules.append({"id": sid, "chat_id": chat_id, "minutes": int(minutes),
+                              "prompt": prompt.strip(), "next": time.time() + int(minutes) * 60})
+            save_schedules(schedules, self.schedules_file)
+        self.tg.send(chat_id, f"Schedule #{sid}: every {minutes} min. /unschedule {sid} to stop.")
+
+    def cmd_schedules(self, chat_id, _arg):
+        schedules = load_schedules(self.schedules_file)
+        lines = [f"#{s['id']} every {s['minutes']} min (next in {max(0, int((s['next'] - time.time()) / 60))} min): "
+                 f"{s['prompt'][:80]}" for s in schedules]
+        self.tg.send(chat_id, "Schedules:\n" + ("\n".join(lines) or "(none)") +
+                     "\n\n/every <minutes> <prompt> to add, /unschedule <id> to remove.")
+
+    def cmd_unschedule(self, chat_id, arg):
+        with self.sched_lock:
+            schedules = load_schedules(self.schedules_file)
+            kept = [s for s in schedules if str(s["id"]) != arg.lstrip("#")]
+            save_schedules(kept, self.schedules_file)
+        self.tg.send(chat_id, f"Removed schedule #{arg.lstrip('#')}." if len(kept) < len(schedules)
+                     else f"No schedule {arg!r}. Send /schedules.")
+
+    def run_due_schedules(self, now: float = None) -> int:
+        """Enqueue every due schedule and re-arm it; returns how many fired.
+
+        shortcut: prompts run in whatever project/backend/mode is active when they fire;
+        store those per schedule if users need pinned targets.
+        """
+        now = time.time() if now is None else now
+        fired = 0
+        with self.sched_lock:
+            schedules = load_schedules(self.schedules_file)
+            for s in schedules:
+                if s["next"] > now:
+                    continue
+                s["next"] = now + s["minutes"] * 60
+                with self.lock:
+                    pending = (s["chat_id"], s["prompt"]) in list(self.queue.queue)
+                if not pending:  # a slow run must not pile up copies of the same prompt
+                    self.enqueue(s["chat_id"], s["prompt"])
+                    fired += 1
+            if schedules:
+                save_schedules(schedules, self.schedules_file)
+        return fired
+
+    def scheduler(self) -> None:
+        while True:
+            time.sleep(SCHEDULER_TICK)
+            try:
+                self.run_due_schedules()
+            except Exception:
+                log.exception("scheduler failed")
 
     def cmd_cancel(self, chat_id, _arg):
         with self.lock:
@@ -814,8 +1001,7 @@ class Bridge:
             self.tg.send(chat_id, f"Not a directory: {target}")
             return
         self.cwd = target
-        self.continue_session = False  # CLI sessions are per-directory
-        self.tg.send(chat_id, f"{label}Working directory: {self.cwd}\nNext prompt starts a fresh session.")
+        self.tg.send(chat_id, f"{label}Working directory: {self.cwd}\n{self.session_note()}")
 
     def cmd_cd(self, chat_id, arg):
         if not arg:
@@ -884,7 +1070,7 @@ class Bridge:
         wait = PROGRESS_INTERVAL
         while not stop.wait(wait):
             wait = PROGRESS_INTERVAL
-            text = (f"Running on {self.backend}... {int(time.time() - started)}s"
+            text = (f"{self.tag}Running on {self.backend}... {int(time.time() - started)}s"
                     f" | queued: {self.queue.qsize()}\n\n{snippet(state.latest)}")
             try:
                 self.tg.edit(chat_id, message_id, text, CANCEL_KB)
@@ -904,14 +1090,16 @@ class Bridge:
         stop = threading.Event()
         status_msg = None
         self.kill_reason = None
-        backend = self.backend
+        backend, cwd, mode = self.backend, self.cwd, self.mode
+        session = (str(cwd), backend)  # the user may switch project mid-run
         spec = self.backends[backend]
         try:
-            argv, stdin_text = build_command(spec, prompt, self.continue_session)
-            log.info("Running %s in %s (continue=%s)", backend, self.cwd, self.continue_session)
-            status_msg = self.tg.send(chat_id, f"Running on {backend}...", CANCEL_KB)
+            cont = session in self.sessions
+            argv, stdin_text = build_command(spec, prompt, cont, mode)
+            log.info("Running %s in %s (continue=%s, mode=%s)", backend, cwd, cont, mode)
+            status_msg = self.tg.send(chat_id, f"{self.tag}Running on {backend} ({mode})...", CANCEL_KB)
             proc = subprocess.Popen(
-                argv, cwd=self.cwd, text=True, encoding="utf-8", errors="replace",
+                argv, cwd=cwd, text=True, encoding="utf-8", errors="replace",
                 stdin=subprocess.PIPE if stdin_text is not None else subprocess.DEVNULL,
                 stdout=subprocess.PIPE, stderr=subprocess.STDOUT, **popen_kwargs(),
             )
@@ -943,7 +1131,8 @@ class Bridge:
             else:
                 status = f"exit {proc.returncode}"
                 if proc.returncode == 0 and not state.is_error:
-                    self.continue_session = bool(spec["continue_args"])
+                    if spec["continue_args"]:
+                        self.sessions.add(session)
                 elif not output:
                     output = "[Process ended with no output - failed]"
             self.reply(chat_id, backend, output or "(no output)", status)
@@ -959,7 +1148,8 @@ class Bridge:
             elapsed = int(time.time() - started)
             if status_msg:
                 try:
-                    self.tg.edit(chat_id, status_msg["message_id"], f"Finished on {backend}: {status} ({elapsed}s)")
+                    self.tg.edit(chat_id, status_msg["message_id"],
+                                 f"{self.tag}Finished on {backend}: {status} ({elapsed}s)")
                 except Exception:
                     log.debug("final status edit failed", exc_info=True)
             self.last_run = (f"{time.strftime('%Y-%m-%d %H:%M:%S')} | {backend} | "
@@ -970,13 +1160,14 @@ class Bridge:
 
     def reply(self, chat_id: int, backend: str, output: str, status: str) -> None:
         """Send output as messages, or summary + document if very long."""
-        header = f"[{backend} | {status}]\n"
+        header = f"{self.tag}[{backend} | {status}]\n"
+        kb = actions_kb(self.mode)
         if len(output) <= DOC_THRESHOLD:
-            self.tg.send(chat_id, header + output, ACTIONS_KB)
+            self.tg.send(chat_id, header + output, kb, parse_mode="HTML")
             return
         summary = output[:3000].rsplit("\n", 1)[0]
         self.tg.send(chat_id, f"{header}Output is {len(output)} chars; full text attached.\n\n"
-                              f"{summary}\n...", ACTIONS_KB)
+                              f"{summary}\n...", kb, parse_mode="HTML")
         name = f"output-{time.strftime('%Y%m%d-%H%M%S')}.md"
         self.tg.send_file(chat_id, name, output.encode("utf-8"), caption=f"Full {backend} output")
 
@@ -987,6 +1178,7 @@ class Bridge:
         me = self.tg.call("getMe")
         self.projects()  # create projects.json on first run
         threading.Thread(target=self.worker, daemon=True).start()
+        threading.Thread(target=self.scheduler, daemon=True).start()
         log.info("Bridge started as @%s; backend=%s cwd=%s", me.get("username"), self.backend, self.cwd)
         if self.pairing_active():
             log.info("Pairing mode: send /pair <code> to @%s from your Telegram account", me.get("username"))

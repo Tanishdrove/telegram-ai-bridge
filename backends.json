@@ -1,14 +1,18 @@
 {
   "agy": {
     "command": "agy",
-    "args": ["-p", "{prompt}", "--output-format", "stream-json", "--mode", "accept-edits"],
+    "args": ["-p", "{prompt}", "--output-format", "stream-json"],
+    "edit_args": ["--mode", "accept-edits"],
+    "plan_args": ["--mode", "plan"],
     "continue_args": ["--continue"],
     "input_mode": "arg",
     "output_parser": "stream-json"
   },
   "claude": {
     "command": "claude",
-    "args": ["-p", "--output-format", "stream-json", "--verbose", "--permission-mode", "acceptEdits"],
+    "args": ["-p", "--output-format", "stream-json", "--verbose"],
+    "edit_args": ["--permission-mode", "acceptEdits"],
+    "plan_args": ["--permission-mode", "plan"],
     "continue_args": ["--continue"],
     "input_mode": "stdin",
     "output_parser": "stream-json"
