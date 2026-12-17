@@ -4,11 +4,11 @@
 #>
 $ErrorActionPreference = 'Stop'
 $taskName = 'TelegramAIBridge'
-$start = Join-Path $PSScriptRoot 'start-bridge.ps1'
+$vbs = Join-Path $PSScriptRoot 'launch-hidden.vbs'
 $user = "$env:USERDOMAIN\$env:USERNAME"
 
-$action = New-ScheduledTaskAction -Execute 'powershell.exe' `
-    -Argument "-NoProfile -ExecutionPolicy Bypass -WindowStyle Hidden -File `"$start`"" `
+$action = New-ScheduledTaskAction -Execute 'wscript.exe' `
+    -Argument "//B //Nologo `"$vbs`"" `
     -WorkingDirectory (Split-Path $PSScriptRoot -Parent)
 $trigger = New-ScheduledTaskTrigger -AtLogOn -User $user
 # ExecutionTimeLimit 0 = run indefinitely (the default would stop the bridge after 72h)
