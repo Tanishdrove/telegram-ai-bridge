@@ -110,6 +110,10 @@ Real environment variables override `.env`. See [`.env.example`](.env.example).
 | `/backends` | List backends, whether each is on PATH; tap to switch |
 | `/backend <name>` | Switch backend |
 | `/new` | Start a fresh conversation for the current project and backend |
+| `/chats` | List up to 8 recent chats the active CLI saved on this PC for the working directory (Claude Code: `~/.claude/projects/`, Antigravity: `~/.gemini/antigravity/brain/`), with tap-to-resume buttons; also the **Chats** button |
+| `/resume <id>` | The next prompt resumes that PC chat (via the backend's `resume_args`, an id prefix is enough); later prompts `--continue` it |
+| `/sessions` | Show `SESSION_CONTEXT.md` (or `session.md` / `SESSIONS.md`) and up to 8 recent `.sessions/*.md` files as buttons; also the **Sessions** button |
+| `/session <name or #>` | Preview a session file and prepend it once to your next prompt as `Context from <path>:` (no argument: `SESSION_CONTEXT.md`; `0` = pointer, `1..8` = list position). Then send e.g. `continue` |
 | `/mode plan` / `/mode edit` | Read-only planning (`plan_args`) or file edits (`edit_args`); also the **Mode** button |
 | `/diff` | `git status -s` and `git diff --stat` of the working directory, plus the diff (attached as `changes.diff` if long); also the **Git Diff** button |
 | `/every <minutes> <prompt>` | Queue a prompt every N minutes (minimum 1) |
@@ -133,6 +137,11 @@ Markdown file.
 **Sessions** are tracked per working directory *and* backend: after a successful run, the next
 prompt in that same project on that same backend continues the conversation, even if you switch
 to `/project B` and later return to `/project A`. `/new` only resets the current pair.
+
+**PC chats and session files**: `/resume` and `/session` are one-time and per project + backend;
+they are used up by the next *successful* run, so a failed run can simply be retried. Backends
+that read the prompt as an argument (not stdin) get a one-line "First read <path>" pointer instead
+of the inlined file, to stay within command-line limits.
 
 **Scheduled prompts** are stored in `schedules.json`, survive restarts, and are added to the normal
 queue. They run in whichever project, backend and mode is active when they fire. A schedule is

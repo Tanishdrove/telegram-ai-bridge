@@ -5,6 +5,7 @@
     "edit_args": ["--mode", "accept-edits"],
     "plan_args": ["--mode", "plan"],
     "continue_args": ["--continue"],
+    "resume_args": ["--conversation", "{session_id}"],
     "input_mode": "arg",
     "output_parser": "stream-json"
   },
@@ -14,6 +15,7 @@
     "edit_args": ["--permission-mode", "acceptEdits"],
     "plan_args": ["--permission-mode", "plan"],
     "continue_args": ["--continue"],
+    "resume_args": ["--resume", "{session_id}"],
     "input_mode": "stdin",
     "output_parser": "stream-json"
   },

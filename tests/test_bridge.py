@@ -1,6 +1,7 @@
 import json
 import os
 import queue
+import re
 import subprocess
 import sys
 import tempfile
@@ -546,6 +547,149 @@ class FeatureTests(TempHome):
         b2.cmd_unschedule(1, "9")
         self.assertIn("No schedule", self.sent[-1])
         self.assertEqual([s["id"] for s in bridge.load_schedules(self.home / "schedules.json")], [2])
+
+
+class ChatAndSessionTests(TempHome):
+    """/chats, /resume, /sessions, /session against a fake home folder and workspace."""
+
+    def setUp(self):
+        super().setUp()
+        self.proj = self.home / "proj"
+        self.proj.mkdir()
+        patcher = mock.patch.object(bridge.Path, "home", return_value=self.home)
+        patcher.start()
+        self.addCleanup(patcher.stop)
+
+    def bridge_with_markup(self, **env):
+        b = self.make_bridge(WORKSPACE_DIR=str(self.proj), **env)
+        self.markups = []
+
+        def send(chat_id, text, markup=None, **_):
+            self.sent.append(text)
+            self.markups.append(markup)
+        b.tg.send = send
+        b.tg.call = lambda *a, **k: None  # answerCallbackQuery
+        b.tg.edit = lambda *a, **k: None
+        return b
+
+    def run_fake(self, b, prompt="hi"):
+        """run_prompt with a fake successful CLI; returns (argv, stdin text)."""
+        stdin = mock.Mock()
+
+        class Proc:
+            stdout, returncode, pid = iter(()), 0, 1
+
+            def __init__(self):
+                self.stdin = stdin
+
+            def wait(self):
+                pass
+        with mock.patch.object(bridge.subprocess, "Popen", return_value=Proc()) as popen:
+            b.run_prompt(1, prompt)
+        return popen.call_args[0][0], (stdin.write.call_args[0][0] if stdin.write.called else None)
+
+    def write_claude_chats(self):
+        d = self.home / ".claude" / "projects" / re.sub(r"[:\\/.]", "-", str(self.proj.resolve()))
+        d.mkdir(parents=True)
+        old, new = d / "11111111-aaaa.jsonl", d / "22222222-bbbb.jsonl"
+        old.write_text(json.dumps({"type": "user", "message": {"content": "hello there"}}) + "\n", encoding="utf-8")
+        new.write_text("not json\n" + "\n".join(json.dumps(e) for e in [
+            {"type": "summary", "summary": "s"},
+            {"type": "user", "isMeta": True, "message": {"content": "caveat"}},
+            {"type": "user", "message": {"content": [{"type": "tool_result", "content": "x"}]}},
+            {"type": "user", "message": {"content": [{"type": "text", "text": "fix the bug"}]}},
+        ]) + "\n", encoding="utf-8")
+        os.utime(old, (1000, 1000))
+        os.utime(new, (2000, 2000))
+
+    def test_resume_args_in_build_command(self):
+        claude, agy, gemini = self.backends["claude"], self.backends["agy"], self.backends["gemini"]
+        argv, _ = bridge.build_command(claude, "hi", True, resume_id="abc-1")
+        self.assertEqual(argv[-2:], ["--resume", "abc-1"])
+        self.assertNotIn("--continue", argv)
+        self.assertEqual(bridge.build_command(agy, "hi", resume_id="x")[0][-2:], ["--conversation", "x"])
+        self.assertEqual(bridge.build_command(gemini, "hi", resume_id="x")[0][1:], ["-p", "hi"])  # no resume_args
+        with self.assertRaises(ValueError):
+            bridge.parse_backends({"x": {"command": "x", "args": ["{prompt}"], "resume_args": ["--resume"]}})
+
+    def test_discover_local_chats(self):
+        self.write_claude_chats()
+        chats = bridge.discover_local_chats("claude", self.proj)
+        self.assertEqual([(c["id"], c["snippet"]) for c in chats],
+                         [("22222222-bbbb", "fix the bug"), ("11111111-aaaa", "hello there")])
+        self.assertEqual(len(bridge.discover_local_chats("claude", self.proj, limit=1)), 1)
+        self.assertEqual(bridge.discover_local_chats("claude", self.home), [])
+        brain = self.home / ".gemini" / "antigravity" / "brain" / "conv-1"
+        brain.mkdir(parents=True)
+        (brain / "task.md").write_text("\n# Ship the feature\n- [ ] step\n", encoding="utf-8")
+        self.assertEqual(bridge.discover_local_chats("agy", self.proj),
+                         [{"id": "conv-1", "mtime": brain.stat().st_mtime, "snippet": "Ship the feature"}])
+        self.assertEqual(bridge.discover_local_chats("gemini", self.proj), [])
+
+    def test_chats_and_resume_flow(self):
+        self.write_claude_chats()
+        b = self.bridge_with_markup()
+        b.cmd_chats(1, "")
+        self.assertIn("fix the bug", self.sent[-1])
+        datas = [row[0]["callback_data"] for row in self.markups[-1]["inline_keyboard"]]
+        self.assertEqual(datas, ["cb:resume:22222222", "cb:resume:11111111"])
+        b.handle_callback({"id": "q", "from": {"id": 1}, "message": {"chat": {"id": 1}}, "data": datas[0]})
+        self.assertEqual(b.pending_resume, {(str(self.proj), "claude"): "22222222-bbbb"})
+        self.assertIn("resumes claude chat 22222222-bbbb", self.sent[-1])
+        argv, _ = self.run_fake(b)
+        self.assertEqual(argv[-2:], ["--resume", "22222222-bbbb"])
+        self.assertNotIn("--continue", argv)
+        self.assertEqual(b.pending_resume, {})                    # used once...
+        self.assertEqual(self.run_fake(b)[0][-1], "--continue")   # ...then normal --continue
+        b.cmd_resume(1, "a&b")
+        self.assertIn("Invalid chat id", self.sent[-1])
+        b.cmd_resume(1, "11111111")
+        b.cmd_new(1, "")
+        self.assertEqual(b.pending_resume, {})
+        b.cmd_backend(1, "gemini")
+        b.cmd_chats(1, "")
+        self.assertIn("no resume_args", self.sent[-1])
+
+    def test_sessions_and_session_context(self):
+        b = self.bridge_with_markup()
+        b.cmd_sessions(1, "")
+        self.assertIn("No SESSION_CONTEXT.md", self.sent[-1])
+        (self.proj / "SESSION_CONTEXT.md").write_text("# Active Session Pointer\nTopic: api", encoding="utf-8")
+        sdir = self.proj / ".sessions"
+        sdir.mkdir()
+        old, new = sdir / "2026-01-01_old-task.md", sdir / "2026-01-02_new-task.md"
+        old.write_text("old notes", encoding="utf-8")
+        new.write_text("new notes", encoding="utf-8")
+        os.utime(old, (1000, 1000))
+        os.utime(new, (2000, 2000))
+        b.cmd_sessions(1, "")
+        self.assertIn("Active Session Pointer", self.sent[-1])
+        self.assertLess(self.sent[-1].index("new-task"), self.sent[-1].index("old-task"))
+        datas = [row[0]["callback_data"] for row in self.markups[-1]["inline_keyboard"]]
+        self.assertEqual(datas, ["cb:sess:0", "cb:sess:1", "cb:sess:2"])
+        key = (str(self.proj), "claude")
+        b.handle_callback({"id": "q", "from": {"id": 1}, "message": {"chat": {"id": 1}}, "data": "cb:sess:1"})
+        self.assertEqual(b.session_prefix[key], "Context from .sessions/2026-01-02_new-task.md:\nnew notes\n\n")
+        self.assertIn("new notes", self.sent[-1])
+        b.cmd_session(1, "old")
+        self.assertIn("old notes", b.session_prefix[key])
+        b.cmd_session(1, "task")
+        self.assertIn("matches", self.sent[-1])
+        b.cmd_session(1, "nope")
+        self.assertIn("No session file", self.sent[-1])
+        b.cmd_session(1, "")
+        self.assertTrue(b.session_prefix[key].startswith("Context from SESSION_CONTEXT.md:\n# Active"))
+        _, stdin_text = self.run_fake(b, "continue")
+        self.assertTrue(stdin_text.startswith("Context from SESSION_CONTEXT.md:"))
+        self.assertTrue(stdin_text.endswith("\n\ncontinue"))
+        self.assertEqual(b.session_prefix, {})                 # one-time
+        self.assertEqual(self.run_fake(b, "next")[1], "next")
+        b.cmd_backend(1, "agy")                                 # arg-mode CLI: single-line pointer
+        b.cmd_session(1, "1")
+        self.assertNotIn("\n", b.session_prefix[(str(self.proj), "agy")])
+        labels = [btn["text"] for row in bridge.actions_kb()["inline_keyboard"] for btn in row]
+        self.assertIn("Chats", labels)
+        self.assertIn("Sessions", labels)
 
 
 class InitWizardTests(TempHome):

@@ -38,6 +38,9 @@ PAIRING_MAX_ATTEMPTS = 5  # wrong /pair codes before pairing is disabled until r
 # cmd.exe metacharacters: unsafe to pass in argv when the CLI is a .cmd/.bat shim
 CMD_META = set('&|<>^%"\r\n')
 NAME_RE = re.compile(r"^[\w.-]{1,40}$")   # project/backend names; keeps callback_data under 64 bytes
+ID_RE = re.compile(r"^[\w-]{1,100}$")     # desktop chat ids passed to the CLI in argv
+SESSION_POINTERS = ("SESSION_CONTEXT.md", "session.md", "SESSIONS.md")
+SESSION_CONTEXT_LIMIT = 20000             # chars of a session .md inlined into the next prompt
 INPUT_MODES = ("arg", "stdin")
 OUTPUT_PARSERS = ("stream-json", "text")
 DEFAULT_FILE_PROMPT = "Look at the attached file and summarise what it contains."
@@ -69,6 +72,7 @@ def actions_kb(mode: str = "edit") -> dict:
          button(f"Mode: {mode.title()}", "mode")],
         [button("Git Diff", "diff"), button("Projects", "projects"),
          button("Queue", "queue"), button("Status", "status")],
+        [button("Chats", "chats"), button("Sessions", "sessions")],
     ]}
 
 
@@ -127,10 +131,12 @@ def parse_backends(data) -> dict:
             raise ValueError(f"backend name {name!r} must match {NAME_RE.pattern}")
         if not isinstance(spec, dict) or not isinstance(spec.get("command"), str) or not spec["command"]:
             raise ValueError(f"backend {name}: 'command' must be a non-empty string")
-        lists = {k: spec.get(k, []) for k in ("args", "continue_args", "edit_args", "plan_args")}
+        lists = {k: spec.get(k, []) for k in ("args", "continue_args", "edit_args", "plan_args", "resume_args")}
         for key, val in lists.items():
             if not isinstance(val, list) or not all(isinstance(a, str) for a in val):
                 raise ValueError(f"backend {name}: '{key}' must be a list of strings")
+        if lists["resume_args"] and not any("{session_id}" in a for a in lists["resume_args"]):
+            raise ValueError(f"backend {name}: 'resume_args' needs a '{{session_id}}' placeholder")
         args = lists["args"]
         mode = spec.get("input_mode", "arg")
         parser = spec.get("output_parser", "text")
@@ -304,8 +310,12 @@ def kill_tree(proc: subprocess.Popen, grace: float = 5.0) -> None:
         pass
 
 
-def build_command(spec: dict, prompt: str, continue_session: bool = False, mode: str = "edit") -> tuple:
-    """Return (argv, stdin_text) for a backend spec; mode adds edit_args or plan_args (if any)."""
+def build_command(spec: dict, prompt: str, continue_session: bool = False, mode: str = "edit",
+                  resume_id: str | None = None) -> tuple:
+    """Return (argv, stdin_text) for a backend spec; mode adds edit_args or plan_args (if any).
+
+    resume_id (with resume_args defined) resumes that specific chat instead of continue_args.
+    """
     exe = shutil.which(spec["command"]) or spec["command"]
     if spec["input_mode"] == "arg":
         if exe.lower().endswith((".cmd", ".bat")) and CMD_META & set(prompt):
@@ -316,9 +326,63 @@ def build_command(spec: dict, prompt: str, continue_session: bool = False, mode:
     else:
         args = list(spec["args"])
     args += spec.get(f"{mode}_args", [])
-    if continue_session:
+    if resume_id and spec.get("resume_args"):
+        args += [a.replace("{session_id}", resume_id) for a in spec["resume_args"]]
+    elif continue_session:
         args += spec["continue_args"]
     return [exe, *args], (prompt if spec["input_mode"] == "stdin" else None)
+
+
+def first_user_text(path: Path) -> str:
+    """Text of the first real user message in a Claude Code .jsonl transcript ('' if none)."""
+    try:
+        with open(path, encoding="utf-8", errors="replace") as f:
+            for line in f:
+                try:
+                    ev = json.loads(line)
+                except ValueError:
+                    continue
+                if not isinstance(ev, dict) or ev.get("type") != "user" or ev.get("isMeta"):
+                    continue
+                msg = ev.get("message")
+                content = msg.get("content") if isinstance(msg, dict) else None
+                if isinstance(content, list):  # skip tool_result-only turns
+                    content = " ".join(str(b.get("text") or "") for b in content
+                                       if isinstance(b, dict) and b.get("type") == "text")
+                if isinstance(content, str) and content.strip():
+                    return content
+    except OSError:
+        pass
+    return ""
+
+
+def discover_local_chats(backend: str, cwd: Path, limit: int = 8) -> list:
+    """Recent chats the backend's desktop CLI saved on this PC: [{id, mtime, snippet}], newest first.
+
+    Knows Claude Code (~/.claude/projects/<encoded cwd>/*.jsonl) and Antigravity
+    (~/.gemini/antigravity/brain/<id>/); other backends return [].
+    """
+    mtime = lambda p: p.stat().st_mtime  # noqa: E731
+    if backend == "claude":
+        root = Path.home() / ".claude" / "projects"
+        resolved = str(Path(cwd).resolve())
+        # Claude Code replaces path separators (and other non-alphanumerics) with "-"; drive case varies
+        names = {re.sub(r"[:\\/.]", "-", resolved).lower(), re.sub(r"[^A-Za-z0-9]", "-", resolved).lower()}
+        dirs = [d for d in root.iterdir() if d.is_dir() and d.name.lower() in names] if root.is_dir() else []
+        files = sorted((f for d in dirs for f in d.glob("*.jsonl")), key=mtime, reverse=True)[:limit]
+        return [{"id": f.stem, "mtime": mtime(f), "snippet": snippet(first_user_text(f), 60)} for f in files]
+    if backend == "agy":
+        # shortcut: brain/ is not split per workspace, so this lists all recent agy chats
+        root = Path.home() / ".gemini" / "antigravity" / "brain"
+        dirs = sorted((d for d in root.iterdir() if d.is_dir()), key=mtime, reverse=True) if root.is_dir() else []
+        out = []
+        for d in dirs[:limit]:
+            md = d / "task.md" if (d / "task.md").is_file() else next(iter(sorted(d.glob("*.md"))), None)
+            lines = md.read_text(encoding="utf-8", errors="replace").splitlines() if md else []
+            title = next((ln.lstrip("#-*> ").strip() for ln in lines if ln.strip()), "")
+            out.append({"id": d.name, "mtime": mtime(d), "snippet": snippet(title, 60)})
+        return out
+    return []
 
 
 def safe_filename(name: str) -> str:
@@ -630,6 +694,8 @@ class Bridge:
         self.backend = cfg["backend"]
         self.cwd = cfg["workspace"]
         self.sessions = set()          # (cwd, backend) pairs whose next prompt continues the CLI session
+        self.pending_resume = {}       # (cwd, backend) -> desktop chat id the next prompt resumes (/resume)
+        self.session_prefix = {}       # (cwd, backend) -> one-time context prepended to the next prompt (/session)
         self.mode = "edit"
         self.tag = f"[{cfg['host_label']}] " if cfg.get("host_label") else ""
         self.schedules_file = self.home / "schedules.json"
@@ -748,6 +814,8 @@ class Bridge:
                 "/queue": self.cmd_queue, "/clearqueue": self.cmd_clearqueue,
                 "/diff": self.cmd_diff, "/mode": self.cmd_mode, "/every": self.cmd_every,
                 "/schedules": self.cmd_schedules, "/unschedule": self.cmd_unschedule,
+                "/chats": self.cmd_chats, "/resume": self.cmd_resume,
+                "/sessions": self.cmd_sessions, "/session": self.cmd_session,
             }.get(cmd)
             if handler:
                 handler(chat_id, arg.strip())
@@ -772,11 +840,15 @@ class Bridge:
             self.switch_project(chat_id, data[5:])
         elif data.startswith("be:"):
             self.cmd_backend(chat_id, data[3:])
+        elif data.startswith("cb:resume:"):
+            self.cmd_resume(chat_id, data[10:])
+        elif data.startswith("cb:sess:"):
+            self.cmd_session(chat_id, data[8:])
         else:
             handler = {
                 "new": self.cmd_new, "status": self.cmd_status, "projects": self.cmd_projects,
                 "backends": self.cmd_backends, "queue": self.cmd_queue, "cancel": self.cmd_cancel,
-                "diff": self.cmd_diff,
+                "diff": self.cmd_diff, "chats": self.cmd_chats, "sessions": self.cmd_sessions,
                 "mode": lambda c, _: self.cmd_mode(c, "plan" if self.mode == "edit" else "edit"),
             }.get(data)
             if handler:
@@ -824,6 +896,8 @@ class Bridge:
             "/status - backend, workspace, running task, queue\n"
             "/backends - list AI CLIs; /backend <name> - switch\n"
             "/new - fresh conversation for this project + backend\n"
+            "/chats - recent chats on this PC; /resume <id> - continue one\n"
+            "/sessions - SESSION_CONTEXT.md + .sessions/*.md; /session <name|#> - load one as context\n"
             "/mode plan|edit - read-only planning or file edits\n"
             "/diff - git status and diff of the working directory\n"
             "/every <minutes> <prompt> - repeat a prompt; /schedules; /unschedule <id>\n"
@@ -869,7 +943,97 @@ class Bridge:
 
     def cmd_new(self, chat_id, _arg):
         self.continue_session = False
+        self.pending_resume.pop((str(self.cwd), self.backend), None)
         self.tg.send(chat_id, f"Next prompt starts a fresh {self.backend} session in {self.cwd}.")
+
+    # ---- desktop chats / session files
+
+    def cmd_chats(self, chat_id, _arg):
+        if not self.backends[self.backend]["resume_args"]:
+            self.tg.send(chat_id, f"{self.backend} has no resume_args in backends.json, so its PC chats "
+                                  "cannot be resumed.")
+            return
+        chats = discover_local_chats(self.backend, self.cwd)
+        if not chats:
+            self.tg.send(chat_id, f"No {self.backend} chats found on this PC for {self.cwd}.")
+            return
+        stamp = lambda c: time.strftime("%Y-%m-%d %H:%M", time.localtime(c["mtime"]))  # noqa: E731
+        lines = [f"{i}. {stamp(c)} [{c['id'][:8]}] {c['snippet'] or '(no text)'}" for i, c in enumerate(chats, 1)]
+        kb = {"inline_keyboard": [[button(f"{i}. {(c['snippet'] or c['id'])[:30]}", "cb:resume:" + c["id"][:8])]
+                                  for i, c in enumerate(chats, 1)]}
+        self.tg.send(chat_id, f"{self.tag}Recent {self.backend} chats in {self.cwd}:\n" + "\n".join(lines)
+                     + "\n\nTap one, or /resume <id>, to continue it with your next prompt.", kb)
+
+    def cmd_resume(self, chat_id, arg):
+        if not arg:
+            self.cmd_chats(chat_id, "")
+            return
+        if not self.backends[self.backend]["resume_args"]:
+            self.cmd_chats(chat_id, "")  # explains that this backend cannot resume
+            return
+        matches = {c["id"] for c in discover_local_chats(self.backend, self.cwd, limit=50) if c["id"].startswith(arg)}
+        if len(matches) > 1:
+            self.tg.send(chat_id, f"{arg!r} matches {len(matches)} chats; send more of the id.")
+            return
+        sid = matches.pop() if matches else arg  # unknown ids go to the CLI as typed
+        if not ID_RE.match(sid):
+            self.tg.send(chat_id, f"Invalid chat id {arg!r}. Send /chats.")
+            return
+        self.pending_resume[(str(self.cwd), self.backend)] = sid
+        self.tg.send(chat_id, f"Next prompt resumes {self.backend} chat {sid} in {self.cwd}; "
+                              "later prompts continue it.")
+
+    def session_files(self) -> tuple:
+        """(pointer file or None, newest-first .sessions/*.md) in the working directory."""
+        pointer = next((self.cwd / n for n in SESSION_POINTERS if (self.cwd / n).is_file()), None)
+        files = sorted((self.cwd / ".sessions").glob("*.md"), key=lambda p: p.stat().st_mtime, reverse=True)
+        return pointer, files
+
+    def cmd_sessions(self, chat_id, _arg):
+        pointer, files = self.session_files()
+        files = files[:8]
+        if not pointer and not files:
+            self.tg.send(chat_id, f"No {' / '.join(SESSION_POINTERS)} or .sessions/*.md in {self.cwd}.")
+            return
+        text = f"{self.tag}Session files in {self.cwd}:\n"
+        if pointer:
+            text += f"\n{pointer.name}:\n{pointer.read_text(encoding='utf-8', errors='replace')[:800].strip()}\n"
+        text += "".join(f"\n{i}. {f.stem} ({time.strftime('%Y-%m-%d %H:%M', time.localtime(f.stat().st_mtime))})"
+                        for i, f in enumerate(files, 1))
+        rows = [[button(pointer.name, "cb:sess:0")]] if pointer else []
+        rows += [[button(f"{i}. {f.stem[:40]}", f"cb:sess:{i}")] for i, f in enumerate(files, 1)]
+        self.tg.send(chat_id, text + "\n\nTap one, or /session <name|#>, to load it as context for your next prompt.",
+                     {"inline_keyboard": rows})
+
+    def cmd_session(self, chat_id, arg):
+        pointer, files = self.session_files()
+        arg = arg.strip().lower().removesuffix(".md")
+        if arg.isdigit():
+            i = int(arg)
+            path = pointer if i == 0 else (files[i - 1] if i <= min(len(files), 8) else None)
+        elif not arg or arg in {n.lower().removesuffix(".md") for n in SESSION_POINTERS}:
+            path = pointer
+        else:
+            exact = [f for f in files if f.stem.lower() == arg]
+            found = [f for f in files if arg in f.stem.lower()]
+            path = exact[0] if exact else (found[0] if len(found) == 1 else None)
+            if not exact and len(found) > 1:
+                self.tg.send(chat_id, f"{arg!r} matches: " + ", ".join(f.stem for f in found[:10]))
+                return
+        if path is None:
+            self.tg.send(chat_id, f"No session file {arg!r} in {self.cwd}. Send /sessions.")
+            return
+        if not self.allowed_path(chat_id, path):  # a symlinked .md must not leak files outside the roots
+            return
+        text = path.read_text(encoding="utf-8", errors="replace")
+        rel = path.relative_to(self.cwd).as_posix()
+        # arg-mode CLIs get a one-line pointer: argv length limits and the .cmd-shim newline guard
+        self.session_prefix[(str(self.cwd), self.backend)] = (
+            f"Context from {rel}:\n{text[:SESSION_CONTEXT_LIMIT]}\n\n"
+            if self.backends[self.backend]["input_mode"] == "stdin"
+            else f"First read {rel} in the working directory for context. ")
+        self.tg.send(chat_id, f"{self.tag}Loaded {rel}:\n\n{text[:1500].strip()}\n\nYour next prompt includes "
+                              "this context - send \"continue\" to pick up where it left off.")
 
     def cmd_mode(self, chat_id, arg):
         arg = arg.lower()
@@ -1095,8 +1259,10 @@ class Bridge:
         spec = self.backends[backend]
         try:
             cont = session in self.sessions
-            argv, stdin_text = build_command(spec, prompt, cont, mode)
-            log.info("Running %s in %s (continue=%s, mode=%s)", backend, cwd, cont, mode)
+            resume_id = self.pending_resume.get(session)
+            prefix = self.session_prefix.get(session, "")
+            argv, stdin_text = build_command(spec, prefix + prompt, cont, mode, resume_id)
+            log.info("Running %s in %s (continue=%s, resume=%s, mode=%s)", backend, cwd, cont, resume_id, mode)
             status_msg = self.tg.send(chat_id, f"{self.tag}Running on {backend} ({mode})...", CANCEL_KB)
             proc = subprocess.Popen(
                 argv, cwd=cwd, text=True, encoding="utf-8", errors="replace",
@@ -1133,6 +1299,9 @@ class Bridge:
                 if proc.returncode == 0 and not state.is_error:
                     if spec["continue_args"]:
                         self.sessions.add(session)
+                    # one-time: used up only by a successful run, so a failed one can be retried
+                    self.pending_resume.pop(session, None)
+                    self.session_prefix.pop(session, None)
                 elif not output:
                     output = "[Process ended with no output - failed]"
             self.reply(chat_id, backend, output or "(no output)", status)
@@ -1220,6 +1389,8 @@ def self_test() -> None:
     assert verify_pairing_code("ab12", "AB12") and not verify_pairing_code("x", "")
     argv, stdin_text = build_command(backends["claude"], "hi", continue_session=True)
     assert "--continue" in argv and "hi" not in argv and stdin_text == "hi"
+    argv, _ = build_command(backends["claude"], "hi", continue_session=True, resume_id="abc")
+    assert argv[-2:] == ["--resume", "abc"] and "--continue" not in argv
     print("self-test OK")
 
 
