@@ -497,22 +497,22 @@ class Telegram:
                                 (body.get("parameters") or {}).get("retry_after"), body.get("error_code"))
         return body["result"]
 
-    def call(self, method: str, timeout: int = 60, **params):
+    def call(self, method: str, http_timeout: int = 60, **params):
         """POST JSON to a Bot API method and return its `result`."""
-        return self._post(method, json.dumps(params).encode("utf-8"), "application/json", timeout)
+        return self._post(method, json.dumps(params).encode("utf-8"), "application/json", http_timeout)
 
     def call_text(self, method: str, params: dict, parse_mode=None, timeout: int = 60):
         """Call a text method; with parse_mode="HTML" render params["text"] from Markdown and
         resend it as plain text if Telegram rejects the formatting (HTTP 400)."""
         if parse_mode == "HTML":
             try:
-                return self.call(method, timeout=timeout, **{
+                return self.call(method, timeout, **{
                     **params, "parse_mode": "HTML", "text": markdown_to_telegram_html(params["text"])})
             except TelegramError as e:
                 if e.code != 400 or "not modified" in str(e):
                     raise
                 log.info("%s rejected HTML (%s); resending as plain text", method, e)
-        return self.call(method, timeout=timeout, **params)
+        return self.call(method, timeout, **params)
 
     def send(self, chat_id: int, text: str, markup: dict = None, parse_mode: str = None):
         """Send text in safe chunks; markup goes on the last chunk. Returns last message or None.
@@ -759,7 +759,7 @@ class Bridge:
     def handle_callback(self, cq: dict) -> None:
         """Handle an inline-button tap."""
         try:
-            self.tg.call("answerCallbackQuery", timeout=15, callback_query_id=cq["id"])
+            self.tg.call("answerCallbackQuery", http_timeout=15, callback_query_id=cq["id"])
         except Exception:
             log.debug("answerCallbackQuery failed", exc_info=True)
         if not self.authorized(cq.get("from", {}), f"callback {cq.get('data')!r}"):
@@ -1188,7 +1188,7 @@ class Bridge:
                 params = {"timeout": 30, "allowed_updates": ["message", "callback_query"]}
                 if offset is not None:
                     params["offset"] = offset
-                updates = self.tg.call("getUpdates", timeout=45, **params)
+                updates = self.tg.call("getUpdates", http_timeout=45, **params)
             except (urllib.error.URLError, TimeoutError, ConnectionError, RuntimeError) as e:
                 log.warning("getUpdates failed: %s; retrying in 5s", e)
                 time.sleep(5)
