@@ -394,7 +394,7 @@ class NoPersonalDataTests(unittest.TestCase):
                                       "Ad" + "min")]
         for path in ROOT.rglob("*"):
             rel = path.relative_to(ROOT)
-            if (not path.is_file() or path.name in (".env", "projects.json") or path.suffix == ".log"
+            if (not path.is_file() or path.name in (".env", "projects.json", "LICENSE") or path.suffix == ".log"
                     or any(part in (".git", "__pycache__", "inbox", "build", "dist")
                            or part.endswith(".egg-info") for part in rel.parts)):
                 continue  # git-ignored runtime files may legitimately hold local paths

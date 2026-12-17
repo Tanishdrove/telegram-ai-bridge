@@ -195,6 +195,30 @@ The bot can make an AI agent edit and run code on your machine — guard it like
 
 Details and vulnerability reporting: [SECURITY.md](SECURITY.md).
 
+## Example mobile workflow
+
+```text
+You:      /project my-api
+Bot:      Switched to my-api (/home/you/code/my-api). Fresh session started.
+
+You:      Run the test suite, fix any failing test, and summarize what changed.
+Bot:      Running on claude (0s)...   [Cancel]
+          Running on claude (12s) — Running pytest...
+          ...
+          Fixed 1 failing assertion in tests/test_auth.py. All 42 tests pass.
+          [New Session] [Switch Backend] [Projects] [Status]
+
+You:      /get pytest-report.txt
+Bot:      (attaches pytest-report.txt)
+```
+
+## Troubleshooting
+
+- **Bot doesn't reply:** Check `bridge.log` in your home folder. Make sure `TELEGRAM_BOT_TOKEN` is valid and your user ID is in `ALLOWED_TELEGRAM_USER_IDS` (or complete `/pair <code>`).
+- **AI CLI not found when running as a service:** `systemd` and `launchd` use a minimal `PATH`. Add the CLI's directory (e.g. `~/.local/bin` or npm global bin) to the service file.
+- **Voice notes say transcription isn't configured:** Install `pip install faster-whisper` or set `TRANSCRIBE_API_URL` in `.env`.
+- **Laptop went to sleep:** On Windows use `scripts/start-bridge.ps1` (calls `SetThreadExecutionState`); on macOS use the `launchd` plist (`caffeinate`); on Linux disable suspend while plugged in.
+
 ## Development
 
 ```bash
