@@ -1,0 +1,1050 @@
+"""Telegram -> desktop AI CLI bridge.
+
+Zero-dependency (Python stdlib only). Long-polls the Telegram Bot API, so no
+inbound ports are required. Only Telegram user IDs in ALLOWED_TELEGRAM_USER_IDS
+are served (or the first user who sends the one-time /pair code); everyone else
+is ignored and logged.
+
+Backends (claude, gemini, codex, aider, ollama, agy, ...) are declared in
+backends.json, so adding a new CLI needs no code changes.
+"""
+
+import hmac
+import json
+import logging
+import os
+import queue
+import re
+import secrets
+import shutil
+import signal
+import subprocess
+import sys
+import threading
+import time
+import urllib.error
+import urllib.request
+import uuid
+from pathlib import Path
+
+PACKAGE_DIR = Path(__file__).resolve().parent
+BUNDLED_BACKENDS = PACKAGE_DIR / "backends.json"
+MSG_LIMIT = 3900          # Telegram hard limit is 4096; leave headroom
+DOC_THRESHOLD = 15000     # above this, send summary + full output as a file
+PROGRESS_INTERVAL = 5     # seconds between live-progress edits (well under Telegram's edit rate limit)
+UPLOAD_LIMIT = 50 * 1024 * 1024   # Bot API sendDocument limit
+PAIRING_MAX_ATTEMPTS = 5  # wrong /pair codes before pairing is disabled until restart
+# cmd.exe metacharacters: unsafe to pass in argv when the CLI is a .cmd/.bat shim
+CMD_META = set('&|<>^%"\r\n')
+NAME_RE = re.compile(r"^[\w.-]{1,40}$")   # project/backend names; keeps callback_data under 64 bytes
+INPUT_MODES = ("arg", "stdin")
+OUTPUT_PARSERS = ("stream-json", "text")
+DEFAULT_FILE_PROMPT = "Look at the attached file and summarise what it contains."
+VOICE_SETUP_HELP = (
+    "No speech-to-text engine is available. Set up one of:\n"
+    "1) TRANSCRIBE_API_URL (+ TRANSCRIBE_API_KEY, TRANSCRIBE_MODEL) in .env - any "
+    "OpenAI-compatible /v1/audio/transcriptions endpoint\n"
+    "2) pip install faster-whisper\n"
+    "3) the `whisper` CLI on PATH (pip install openai-whisper)\n"
+    "Then restart the bridge."
+)
+
+log = logging.getLogger("telegram_ai_bridge")
+
+
+def button(text: str, data: str) -> dict:
+    return {"text": text, "callback_data": data}
+
+
+def grid(names, prefix: str, per_row: int = 3) -> dict:
+    names = list(names)
+    return {"inline_keyboard": [[button(n, prefix + n) for n in names[i:i + per_row]]
+                                for i in range(0, len(names), per_row)]}
+
+
+ACTIONS_KB = {"inline_keyboard": [
+    [button("New Session", "new"), button("Backends", "backends")],
+    [button("Projects", "projects"), button("Queue", "queue"), button("Status", "status")],
+]}
+CANCEL_KB = {"inline_keyboard": [[button("Cancel", "cancel")]]}
+
+
+# --------------------------------------------------------------------------- config
+
+def load_env_file(path: Path) -> dict:
+    """Parse a simple KEY=VALUE .env file (comments and blank lines ignored)."""
+    values = {}
+    if not path.is_file():
+        return values
+    for raw in path.read_text(encoding="utf-8").splitlines():
+        line = raw.strip()
+        if not line or line.startswith("#") or "=" not in line:
+            continue
+        key, _, val = line.partition("=")
+        val = val.strip()
+        if len(val) >= 2 and val[0] == val[-1] and val[0] in "'\"":
+            val = val[1:-1]
+        values[key.strip()] = val
+    return values
+
+
+def update_env_file(path: Path, updates: dict) -> None:
+    """Set keys in a .env file in place (value None removes the key); other lines are kept."""
+    lines = path.read_text(encoding="utf-8").splitlines() if path.is_file() else []
+    out, seen = [], set()
+    for line in lines:
+        stripped = line.strip()
+        key = stripped.partition("=")[0].strip() if "=" in stripped and not stripped.startswith("#") else None
+        if key is not None and key in updates:
+            seen.add(key)
+            if updates[key] is not None:
+                out.append(f"{key}={updates[key]}")
+            continue
+        out.append(line)
+    out += [f"{k}={v}" for k, v in updates.items() if k not in seen and v is not None]
+    path.write_text("\n".join(out) + "\n", encoding="utf-8")
+    try:
+        os.chmod(path, 0o600)  # holds the bot token
+    except OSError:
+        pass
+
+
+def parse_backends(data) -> dict:
+    """Validate a backends.json mapping and fill defaults; raises ValueError."""
+    if not isinstance(data, dict) or not data:
+        raise ValueError("backends.json must be a non-empty JSON object")
+    out = {}
+    for name, spec in data.items():
+        if not NAME_RE.match(name):
+            raise ValueError(f"backend name {name!r} must match {NAME_RE.pattern}")
+        if not isinstance(spec, dict) or not isinstance(spec.get("command"), str) or not spec["command"]:
+            raise ValueError(f"backend {name}: 'command' must be a non-empty string")
+        args, cont = spec.get("args", []), spec.get("continue_args", [])
+        for key, val in (("args", args), ("continue_args", cont)):
+            if not isinstance(val, list) or not all(isinstance(a, str) for a in val):
+                raise ValueError(f"backend {name}: '{key}' must be a list of strings")
+        mode = spec.get("input_mode", "arg")
+        parser = spec.get("output_parser", "text")
+        if mode not in INPUT_MODES:
+            raise ValueError(f"backend {name}: input_mode must be one of {INPUT_MODES}")
+        if parser not in OUTPUT_PARSERS:
+            raise ValueError(f"backend {name}: output_parser must be one of {OUTPUT_PARSERS}")
+        if mode == "arg" and not any("{prompt}" in a for a in args):
+            raise ValueError(f"backend {name}: input_mode 'arg' needs a '{{prompt}}' placeholder in args")
+        out[name] = {"command": spec["command"], "args": args, "continue_args": cont,
+                     "input_mode": mode, "output_parser": parser}
+    return out
+
+
+def backends_path(home: Path) -> Path:
+    """A backends.json in the home folder overrides the bundled default."""
+    local = home / "backends.json"
+    return local if local.is_file() else BUNDLED_BACKENDS
+
+
+def load_backends(home: Path) -> dict:
+    path = backends_path(home)
+    try:
+        return parse_backends(json.loads(path.read_text(encoding="utf-8")))
+    except ValueError as e:
+        raise ValueError(f"{path}: {e}") from None
+
+
+def to_abs(path: str, base: Path) -> Path:
+    p = Path(path.strip().strip('"')).expanduser()
+    return (p if p.is_absolute() else base / p).resolve()
+
+
+def parse_roots(value: str, base: Path) -> list:
+    """ALLOWED_ROOTS: comma-separated directories; empty means no restriction."""
+    return [to_abs(p, base) for p in (value or "").split(",") if p.strip()]
+
+
+def within_roots(path: Path, roots: list) -> bool:
+    """True if path (symlinks resolved) is inside one of roots, or roots is empty."""
+    if not roots:
+        return True
+    p = Path(path).resolve()
+    return any(p.is_relative_to(r) for r in roots)
+
+
+def parse_config(env: dict, backends: dict, home: Path) -> dict:
+    """Validate settings from a mapping; raises ValueError with a readable message."""
+    get = lambda k, d="": (env.get(k) or d).strip()  # noqa: E731
+    token = get("TELEGRAM_BOT_TOKEN")
+    if not token:
+        raise ValueError("TELEGRAM_BOT_TOKEN is not set (run --init or see .env.example)")
+    try:
+        allowed = {int(x) for x in get("ALLOWED_TELEGRAM_USER_IDS").split(",") if x.strip()}
+    except ValueError:
+        raise ValueError("ALLOWED_TELEGRAM_USER_IDS must be comma-separated integers") from None
+    pairing_code = get("PAIRING_CODE")
+    if not allowed and not pairing_code:
+        raise ValueError("ALLOWED_TELEGRAM_USER_IDS is required - refusing to run open to everyone "
+                         "(run --init to set up a one-time pairing code)")
+    backend = get("DEFAULT_BACKEND", "claude")
+    if backend not in backends:
+        raise ValueError(f"DEFAULT_BACKEND {backend!r} is not in backends.json ({', '.join(backends)})")
+    workspace = to_abs(get("WORKSPACE_DIR", "."), home)
+    if not workspace.is_dir():
+        raise ValueError(f"WORKSPACE_DIR does not exist: {workspace}")
+    roots = parse_roots(get("ALLOWED_ROOTS"), home)
+    if not within_roots(workspace, roots):
+        raise ValueError(f"WORKSPACE_DIR {workspace} is outside ALLOWED_ROOTS")
+    try:
+        timeout = int(get("COMMAND_TIMEOUT_SEC", "1800"))
+    except ValueError:
+        raise ValueError("COMMAND_TIMEOUT_SEC must be an integer") from None
+    if timeout <= 0:
+        raise ValueError("COMMAND_TIMEOUT_SEC must be positive")
+    return {
+        "home": home,
+        "token": token,
+        "allowed": allowed,
+        "pairing_code": "" if allowed else pairing_code,
+        "backend": backend,
+        "workspace": workspace,
+        "roots": roots,
+        "timeout": timeout,
+        "transcribe_url": get("TRANSCRIBE_API_URL"),
+        "transcribe_key": get("TRANSCRIBE_API_KEY"),
+        "transcribe_model": get("TRANSCRIBE_MODEL", "whisper-1"),
+    }
+
+
+def load_projects(path: Path, workspace: Path) -> dict:
+    """Read bookmarks, creating the file with {"default": workspace} on first run."""
+    if not path.is_file():
+        save_projects({"default": str(workspace)}, path)
+    data = json.loads(path.read_text(encoding="utf-8"))
+    return {str(k): str(v) for k, v in data.items()}
+
+
+def save_projects(projects: dict, path: Path) -> None:
+    path.write_text(json.dumps(projects, indent=2) + "\n", encoding="utf-8")
+
+
+def generate_pairing_code() -> str:
+    return secrets.token_hex(4).upper()
+
+
+def verify_pairing_code(given: str, expected: str) -> bool:
+    """Constant-time, case-insensitive comparison; an empty expected code never matches."""
+    if not expected or not given:
+        return False
+    return hmac.compare_digest(given.strip().upper().encode(), expected.strip().upper().encode())
+
+
+# --------------------------------------------------------------------------- helpers
+
+def chunk_text(text: str, limit: int = MSG_LIMIT) -> list:
+    """Split text into <= limit chunks, breaking on line boundaries where possible."""
+    chunks, current = [], ""
+    for line in text.splitlines(keepends=True):
+        while len(line) > limit:  # a single overlong line: hard split
+            if current:
+                chunks.append(current)
+                current = ""
+            chunks.append(line[:limit])
+            line = line[limit:]
+        if len(current) + len(line) > limit:
+            chunks.append(current)
+            current = ""
+        current += line
+    if current.strip():
+        chunks.append(current)
+    return chunks or ["(empty output)"]
+
+
+def popen_kwargs() -> dict:
+    """Own process group on POSIX (so kill_tree reaches children); no console window on Windows."""
+    if os.name == "nt":
+        return {"creationflags": getattr(subprocess, "CREATE_NO_WINDOW", 0)}
+    return {"start_new_session": True}
+
+
+def kill_tree(proc: subprocess.Popen, grace: float = 5.0) -> None:
+    """Kill a process and its children (CLI shims spawn node/child processes)."""
+    if proc.poll() is not None:
+        return
+    if os.name == "nt":
+        subprocess.run(["taskkill", "/F", "/T", "/PID", str(proc.pid)],
+                       capture_output=True, check=False)
+        return
+    try:
+        pgid = os.getpgid(proc.pid)
+        os.killpg(pgid, signal.SIGTERM)
+    except ProcessLookupError:
+        return
+    try:
+        proc.wait(timeout=grace)
+    except subprocess.TimeoutExpired:
+        pass
+    try:
+        os.killpg(pgid, signal.SIGKILL)  # stragglers that ignored SIGTERM
+    except ProcessLookupError:
+        pass
+
+
+def build_command(spec: dict, prompt: str, continue_session: bool = False) -> tuple:
+    """Return (argv, stdin_text) for a backend spec from backends.json."""
+    exe = shutil.which(spec["command"]) or spec["command"]
+    if spec["input_mode"] == "arg":
+        if exe.lower().endswith((".cmd", ".bat")) and CMD_META & set(prompt):
+            raise ValueError("Prompt contains characters (& | < > ^ % \" or newlines) that are unsafe "
+                             f"to pass to the {spec['command']} .cmd shim. Rephrase it, or use a backend "
+                             "with input_mode 'stdin'.")
+        args = [a.replace("{prompt}", prompt) for a in spec["args"]]
+    else:
+        args = list(spec["args"])
+    if continue_session:
+        args += spec["continue_args"]
+    return [exe, *args], (prompt if spec["input_mode"] == "stdin" else None)
+
+
+def safe_filename(name: str) -> str:
+    """Strip directories and odd characters from an untrusted filename."""
+    cleaned = re.sub(r"[^\w.-]", "_", Path(name or "file").name).strip("._")
+    return cleaned[:100] or "file"
+
+
+def multipart(fields: dict, files: dict) -> tuple:
+    """Build a multipart/form-data body. files: {field: (filename, bytes, content_type)}."""
+    boundary = uuid.uuid4().hex
+    out = []
+    for name, value in fields.items():
+        out += [f"--{boundary}".encode(),
+                f'Content-Disposition: form-data; name="{name}"'.encode(), b"",
+                str(value).encode("utf-8")]
+    for name, (filename, data, ctype) in files.items():
+        filename = filename.replace('"', "_").replace("\r", "").replace("\n", "")
+        out += [f"--{boundary}".encode(),
+                f'Content-Disposition: form-data; name="{name}"; filename="{filename}"'.encode("utf-8"),
+                f"Content-Type: {ctype}".encode(), b"", data]
+    out += [f"--{boundary}--".encode(), b""]
+    return b"\r\n".join(out), f"multipart/form-data; boundary={boundary}"
+
+
+def drain_queue(q: queue.Queue) -> int:
+    """Remove all pending items; return how many were dropped."""
+    n = 0
+    while True:
+        try:
+            q.get_nowait()
+        except queue.Empty:
+            return n
+        n += 1
+
+
+def snippet(text: str, limit: int = 300) -> str:
+    text = " ".join(text.split())
+    return text if len(text) <= limit else text[:limit] + "..."
+
+
+class StreamState:
+    """Accumulates NDJSON events from `--output-format stream-json`.
+
+    Understands Claude Code events (system/assistant/user/result) and degrades to
+    generic keys (result/text/content) for other CLIs; non-JSON lines are kept as raw text.
+    """
+
+    def __init__(self):
+        self.result = None
+        self.is_error = False
+        self.texts = []
+        self.raw = []
+        self.latest = "starting..."
+
+    def feed(self, line: str) -> None:
+        line = line.strip()
+        if not line:
+            return
+        try:
+            ev = json.loads(line)
+        except ValueError:
+            ev = None
+        if not isinstance(ev, dict):
+            self.raw.append(line)
+            self.latest = line
+            return
+        etype = str(ev.get("type", ""))
+        if isinstance(ev.get("result"), str):
+            self.result = ev["result"]
+            self.is_error = bool(ev.get("is_error")) or ev.get("subtype", "success") != "success"
+            self.latest = "finishing..."
+            return
+        msg = ev.get("message")
+        content = msg.get("content") if isinstance(msg, dict) else ev.get("content", ev.get("text"))
+        if isinstance(content, str):
+            content = [{"type": "text", "text": content}]
+        if isinstance(content, list):
+            for block in content:
+                if not isinstance(block, dict):
+                    continue
+                kind = block.get("type")
+                if kind == "text" and block.get("text") and etype != "user":
+                    self.texts.append(block["text"])
+                    self.latest = block["text"]
+                elif kind == "tool_use":
+                    self.latest = f"tool: {block.get('name', '?')}"
+            return
+        if etype:
+            self.latest = f"{etype} {ev.get('subtype', '')}".strip()
+
+    def final_text(self) -> str:
+        if self.result:
+            return self.result
+        if self.texts:
+            return "\n\n".join(self.texts)
+        return "\n".join(self.raw)
+
+
+class TextState:
+    """Plain-text output: keep everything verbatim, show the last non-empty line as progress."""
+
+    def __init__(self):
+        self.lines = []
+        self.is_error = False
+        self.latest = "starting..."
+
+    def feed(self, line: str) -> None:
+        self.lines.append(line)
+        if line.strip():
+            self.latest = line.strip()
+
+    def final_text(self) -> str:
+        return "".join(self.lines).strip()
+
+
+def make_parser(name: str):
+    return StreamState() if name == "stream-json" else TextState()
+
+
+# --------------------------------------------------------------------------- telegram
+
+class TelegramError(RuntimeError):
+    def __init__(self, message: str, retry_after=None):
+        super().__init__(message)
+        self.retry_after = retry_after
+
+
+class Telegram:
+    """Minimal Telegram Bot API client using urllib."""
+
+    def __init__(self, token: str):
+        self.token = token
+        self.base = f"https://api.telegram.org/bot{token}/"
+
+    def _post(self, method: str, data: bytes, ctype: str, timeout: int):
+        req = urllib.request.Request(self.base + method, data=data, headers={"Content-Type": ctype})
+        try:
+            with urllib.request.urlopen(req, timeout=timeout) as resp:
+                body = json.loads(resp.read().decode("utf-8"))
+        except urllib.error.HTTPError as e:  # 4xx/5xx still carry a JSON body (e.g. 429 retry_after)
+            try:
+                body = json.loads(e.read().decode("utf-8"))
+            except ValueError:
+                raise TelegramError(f"{method} HTTP {e.code}") from None
+        if not body.get("ok"):
+            raise TelegramError(f"{method} failed: {body.get('description')}",
+                                (body.get("parameters") or {}).get("retry_after"))
+        return body["result"]
+
+    def call(self, method: str, timeout: int = 60, **params):
+        """POST JSON to a Bot API method and return its `result`."""
+        return self._post(method, json.dumps(params).encode("utf-8"), "application/json", timeout)
+
+    def send(self, chat_id: int, text: str, markup: dict = None):
+        """Send text in safe chunks; markup goes on the last chunk. Returns last message or None."""
+        parts = chunk_text(text)
+        last = None
+        for i, part in enumerate(parts):
+            params = {"chat_id": chat_id, "text": part}
+            if markup and i == len(parts) - 1:
+                params["reply_markup"] = markup
+            for attempt in (1, 2):
+                try:
+                    last = self.call("sendMessage", **params)
+                    break
+                except TelegramError as e:
+                    if e.retry_after and attempt == 1:
+                        time.sleep(e.retry_after)
+                        continue
+                    log.warning("sendMessage failed: %s", e)
+                    break
+                except Exception:
+                    log.exception("sendMessage failed")
+                    break
+        return last
+
+    def edit(self, chat_id: int, message_id: int, text: str, markup: dict = None) -> None:
+        """Edit a message in place; raises TelegramError (caller decides on retry_after)."""
+        params = {"chat_id": chat_id, "message_id": message_id, "text": text[:MSG_LIMIT]}
+        if markup:
+            params["reply_markup"] = markup
+        try:
+            self.call("editMessageText", timeout=20, **params)
+        except TelegramError as e:
+            if "not modified" not in str(e):
+                raise
+
+    def send_file(self, chat_id: int, filename: str, data: bytes, caption: str = "") -> bool:
+        """Upload a document via multipart/form-data."""
+        body, ctype = multipart({"chat_id": chat_id, "caption": caption[:1000]},
+                                {"document": (filename, data, "application/octet-stream")})
+        try:
+            self._post("sendDocument", body, ctype, timeout=300)
+            return True
+        except Exception:
+            log.exception("sendDocument failed")
+            self.send(chat_id, "Failed to upload file; check bridge.log.")
+            return False
+
+    def download(self, file_id: str, dest: Path) -> Path:
+        """getFile + download to dest (bots can fetch files up to 20 MB)."""
+        info = self.call("getFile", file_id=file_id)
+        url = f"https://api.telegram.org/file/bot{self.token}/{info['file_path']}"
+        with urllib.request.urlopen(url, timeout=300) as resp, open(dest, "wb") as f:
+            shutil.copyfileobj(resp, f)
+        return dest
+
+
+# --------------------------------------------------------------------------- transcription
+
+def transcribe(path: Path, cfg: dict) -> tuple:
+    """Return (text, engine) or (None, error_summary) if no engine works."""
+    errors = []
+    if cfg.get("transcribe_url"):
+        try:
+            body, ctype = multipart({"model": cfg["transcribe_model"]},
+                                    {"file": (path.name, path.read_bytes(), "application/octet-stream")})
+            headers = {"Content-Type": ctype}
+            if cfg.get("transcribe_key"):
+                headers["Authorization"] = f"Bearer {cfg['transcribe_key']}"
+            req = urllib.request.Request(cfg["transcribe_url"], data=body, headers=headers)
+            with urllib.request.urlopen(req, timeout=300) as resp:
+                return json.loads(resp.read().decode("utf-8"))["text"].strip(), "api"
+        except Exception as e:
+            errors.append(f"api: {e}")
+    try:
+        import faster_whisper  # optional dependency
+    except ImportError:
+        pass
+    else:
+        try:
+            # shortcut: model reloads per note and size is fixed at "base"; cache/config it if latency matters
+            model = faster_whisper.WhisperModel("base", device="auto", compute_type="int8")
+            segments, _ = model.transcribe(str(path))
+            return " ".join(s.text.strip() for s in segments).strip(), "faster-whisper"
+        except Exception as e:
+            errors.append(f"faster-whisper: {e}")
+    exe = shutil.which("whisper")
+    if exe:
+        try:
+            subprocess.run([exe, str(path), "--model", "base", "--output_format", "txt",
+                            "--output_dir", str(path.parent)],
+                           capture_output=True, timeout=900, check=True, **popen_kwargs())
+            return path.with_suffix(".txt").read_text(encoding="utf-8").strip(), "whisper-cli"
+        except Exception as e:
+            errors.append(f"whisper-cli: {e}")
+    return None, "; ".join(errors)
+
+
+# --------------------------------------------------------------------------- bridge
+
+class Bridge:
+    """Holds runtime state and dispatches Telegram updates."""
+
+    def __init__(self, cfg: dict, backends: dict):
+        self.cfg = cfg
+        self.backends = backends
+        self.home = Path(cfg["home"])
+        self.inbox = self.home / "inbox"
+        self.projects_file = self.home / "projects.json"
+        self.env_file = self.home / ".env"
+        self.tg = Telegram(cfg["token"])
+        self.backend = cfg["backend"]
+        self.cwd = cfg["workspace"]
+        self.continue_session = False
+        self.pairing_attempts = 0
+        self.proc = None
+        self.kill_reason = None        # "cancelled" / "timeout" for the active run
+        self.lock = threading.Lock()   # guards self.proc / running state
+        self.running = False
+        self.current = ""
+        self.last_run = "none yet"
+        self.queue = queue.Queue()
+
+    def projects(self) -> dict:
+        return load_projects(self.projects_file, self.cfg["workspace"])
+
+    # ---- pairing / auth
+
+    def pairing_active(self) -> bool:
+        return (not self.cfg["allowed"] and bool(self.cfg["pairing_code"])
+                and self.pairing_attempts < PAIRING_MAX_ATTEMPTS)
+
+    def cmd_pair(self, chat_id: int, user: dict, code: str) -> None:
+        if not verify_pairing_code(code, self.cfg["pairing_code"]):
+            self.pairing_attempts += 1
+            log.warning("Wrong pairing code from id=%s username=%s (%d/%d)", user.get("id"),
+                        user.get("username"), self.pairing_attempts, PAIRING_MAX_ATTEMPTS)
+            if not self.pairing_active():
+                log.warning("Pairing disabled after too many attempts; restart the bridge to retry")
+            self.tg.send(chat_id, "Wrong pairing code.")
+            return
+        uid = int(user["id"])
+        self.cfg["allowed"] = {uid}
+        self.cfg["pairing_code"] = ""
+        update_env_file(self.env_file, {"ALLOWED_TELEGRAM_USER_IDS": str(uid), "PAIRING_CODE": None})
+        os.environ.pop("PAIRING_CODE", None)
+        log.info("Paired Telegram user id=%s username=%s", uid, user.get("username"))
+        self.tg.send(chat_id, f"Paired! Your user ID {uid} is now the only allowed user.", ACTIONS_KB)
+
+    def authorized(self, user: dict, what: str) -> bool:
+        if user.get("id") in self.cfg["allowed"]:
+            return True
+        log.warning("Unauthorized %s from id=%s username=%s", what, user.get("id"), user.get("username"))
+        return False
+
+    # ---- queue
+
+    def enqueue(self, chat_id: int, prompt: str) -> None:
+        with self.lock:
+            busy = self.running or not self.queue.empty()
+            self.queue.put((chat_id, prompt))
+            pos = self.queue.qsize()
+        if busy:
+            self.tg.send(chat_id, f"Queued at #{pos}. /queue to view, /clearqueue to drop pending.")
+
+    def worker(self) -> None:
+        while True:
+            chat_id, prompt = self.queue.get()
+            with self.lock:
+                self.running = True
+                self.current = prompt
+            try:
+                self.run_prompt(chat_id, prompt)
+            except Exception:
+                log.exception("worker: run_prompt crashed")
+            finally:
+                with self.lock:
+                    self.running = False
+                    self.current = ""
+
+    # ---- update handling
+
+    def handle(self, msg: dict) -> None:
+        """Route one incoming message."""
+        chat_id = msg["chat"]["id"]
+        user = msg.get("from", {})
+        text = (msg.get("text") or "").strip()
+        cmd, _, arg = text.partition(" ")
+        cmd = cmd.split("@")[0].lower()  # strip /cmd@BotName
+        if cmd == "/pair":
+            if self.pairing_active():
+                self.cmd_pair(chat_id, user, arg)
+            elif user.get("id") in self.cfg["allowed"]:
+                self.tg.send(chat_id, "Already paired.")
+            return
+        if not self.authorized(user, f"message {text[:100]!r}"):
+            return
+        if any(k in msg for k in ("photo", "document", "voice", "audio")):
+            threading.Thread(target=self.handle_media, args=(chat_id, msg), daemon=True).start()
+            return
+        if not text:
+            return
+        if text.startswith("/"):
+            handler = {
+                "/start": self.cmd_help, "/help": self.cmd_help, "/status": self.cmd_status,
+                "/backends": self.cmd_backends, "/backend": self.cmd_backend, "/new": self.cmd_new,
+                "/cancel": self.cmd_cancel, "/cd": self.cmd_cd, "/get": self.cmd_get,
+                "/projects": self.cmd_projects, "/project": self.cmd_project,
+                "/queue": self.cmd_queue, "/clearqueue": self.cmd_clearqueue,
+            }.get(cmd)
+            if handler:
+                handler(chat_id, arg.strip())
+            else:
+                self.tg.send(chat_id, f"Unknown command {cmd}. Send /help.")
+            return
+        self.enqueue(chat_id, text)
+
+    def handle_callback(self, cq: dict) -> None:
+        """Handle an inline-button tap."""
+        try:
+            self.tg.call("answerCallbackQuery", timeout=15, callback_query_id=cq["id"])
+        except Exception:
+            log.debug("answerCallbackQuery failed", exc_info=True)
+        if not self.authorized(cq.get("from", {}), f"callback {cq.get('data')!r}"):
+            return
+        chat_id = ((cq.get("message") or {}).get("chat") or {}).get("id")
+        data = cq.get("data") or ""
+        if chat_id is None:
+            return
+        if data.startswith("proj:"):
+            self.switch_project(chat_id, data[5:])
+        elif data.startswith("be:"):
+            self.cmd_backend(chat_id, data[3:])
+        else:
+            handler = {
+                "new": self.cmd_new, "status": self.cmd_status, "projects": self.cmd_projects,
+                "backends": self.cmd_backends, "queue": self.cmd_queue, "cancel": self.cmd_cancel,
+            }.get(data)
+            if handler:
+                handler(chat_id, "")
+
+    def handle_media(self, chat_id: int, msg: dict) -> None:
+        """Download photo/document/voice/audio into inbox/ and queue a prompt."""
+        try:
+            self.inbox.mkdir(exist_ok=True)
+            stamp = time.strftime("%Y%m%d-%H%M%S")
+            if "photo" in msg:
+                file_id, name = msg["photo"][-1]["file_id"], "photo.jpg"
+            else:
+                kind = next(k for k in ("document", "voice", "audio") if k in msg)
+                obj = msg[kind]
+                ext = {"voice": ".ogg", "audio": ".mp3"}.get(kind, "")
+                file_id, name = obj["file_id"], obj.get("file_name") or f"{kind}{ext}"
+            path = self.tg.download(file_id, self.inbox / f"{stamp}_{safe_filename(name)}")
+        except Exception as e:
+            log.exception("download failed")
+            self.tg.send(chat_id, f"Could not download the file (bots can only fetch <= 20 MB): {e}")
+            return
+        log.info("Saved upload to %s", path)
+        if "voice" in msg or "audio" in msg:
+            self.tg.send(chat_id, f"Voice note saved: {path}\nTranscribing...")
+            text, info = transcribe(path, self.cfg)
+            if not text:
+                detail = f"\n\nErrors: {info}" if info else ""
+                self.tg.send(chat_id, f"{VOICE_SETUP_HELP}\n\nAudio saved at: {path}{detail}")
+                return
+            self.tg.send(chat_id, f"Heard ({info}):\n{text}")
+            self.enqueue(chat_id, text)
+            return
+        caption = (msg.get("caption") or "").strip() or DEFAULT_FILE_PROMPT
+        # single line so it also passes the .cmd-shim newline guard
+        self.enqueue(chat_id, f"{caption} (Attached file saved at: {path})")
+
+    # ---- commands
+
+    def cmd_help(self, chat_id, _arg):
+        self.tg.send(chat_id, (
+            "Telegram AI bridge\n"
+            f"Backend: {self.backend}\nWorkspace: {self.cwd}\n\n"
+            "Commands:\n"
+            "/status - backend, workspace, running task, queue\n"
+            "/backends - list AI CLIs; /backend <name> - switch (fresh session)\n"
+            "/new - start a fresh conversation\n"
+            "/cancel - stop the running task\n"
+            "/queue - show pending prompts; /clearqueue - drop them\n"
+            "/cd <path> - change working directory\n"
+            "/projects - list bookmarks; /project <name> - switch\n"
+            "/project add <name> <path> - save a bookmark\n"
+            "/get <path> - download a file (<= 50 MB)\n"
+            "Text, photos, files and voice notes are sent as prompts."
+        ), ACTIONS_KB)
+
+    def cmd_status(self, chat_id, _arg):
+        running = f"yes - {self.current[:80]!r}" if self.running else "no"
+        roots = ", ".join(map(str, self.cfg["roots"])) or "(unrestricted)"
+        if not self.backends[self.backend]["continue_args"]:
+            session = "n/a (backend has no continue_args; every prompt is fresh)"
+        else:
+            session = "yes" if self.continue_session else "no (fresh)"
+        self.tg.send(chat_id, (
+            f"Backend: {self.backend}\nWorkspace: {self.cwd}\nAllowed roots: {roots}\n"
+            f"Running: {running}\nQueued: {self.queue.qsize()}\n"
+            f"Continue session: {session}\nLast run: {self.last_run}"
+        ), ACTIONS_KB)
+
+    def cmd_backends(self, chat_id, _arg):
+        lines = [f"{'*' if n == self.backend else '-'} {n} ({s['command']}): "
+                 f"{'found' if shutil.which(s['command']) else 'NOT on PATH'}"
+                 for n, s in self.backends.items()]
+        self.tg.send(chat_id, "Backends (* = active):\n" + "\n".join(lines) +
+                     "\n\n/backend <name> or tap to switch.", grid(self.backends, "be:"))
+
+    def cmd_backend(self, chat_id, arg):
+        if not arg:
+            self.cmd_backends(chat_id, "")
+            return
+        if arg not in self.backends:
+            self.tg.send(chat_id, f"Unknown backend {arg!r}. Available: {', '.join(self.backends)}")
+            return
+        self.backend = arg
+        self.continue_session = False  # --continue would resume the other CLI's history
+        self.tg.send(chat_id, f"Backend set to {self.backend}. Next prompt starts a fresh session.")
+
+    def cmd_new(self, chat_id, _arg):
+        self.continue_session = False
+        self.tg.send(chat_id, "Next prompt starts a fresh session.")
+
+    def cmd_cancel(self, chat_id, _arg):
+        with self.lock:
+            proc = self.proc
+        if proc is None or proc.poll() is not None:
+            self.tg.send(chat_id, "Nothing is running.")
+            return
+        self.kill_reason = "cancelled"
+        kill_tree(proc)
+        log.info("Cancelled pid %s", proc.pid)
+        self.tg.send(chat_id, f"Cancelled. {self.queue.qsize()} prompt(s) still queued.")
+
+    def cmd_queue(self, chat_id, _arg):
+        self.tg.send(chat_id, f"Running: {'yes' if self.running else 'no'}\n"
+                              f"Pending in queue: {self.queue.qsize()}")
+
+    def cmd_clearqueue(self, chat_id, _arg):
+        self.tg.send(chat_id, f"Cleared {drain_queue(self.queue)} pending prompt(s).")
+
+    def resolve(self, arg: str) -> Path:
+        return to_abs(arg, self.cwd)
+
+    def allowed_path(self, chat_id, path: Path) -> bool:
+        if within_roots(path, self.cfg["roots"]):
+            return True
+        log.warning("Blocked path outside ALLOWED_ROOTS: %s", path)
+        self.tg.send(chat_id, f"Refused: {path} is outside ALLOWED_ROOTS.")
+        return False
+
+    def set_cwd(self, chat_id, target: Path, label: str = "") -> None:
+        if not self.allowed_path(chat_id, target):
+            return
+        if not target.is_dir():
+            self.tg.send(chat_id, f"Not a directory: {target}")
+            return
+        self.cwd = target
+        self.continue_session = False  # CLI sessions are per-directory
+        self.tg.send(chat_id, f"{label}Working directory: {self.cwd}\nNext prompt starts a fresh session.")
+
+    def cmd_cd(self, chat_id, arg):
+        if not arg:
+            self.tg.send(chat_id, f"Current directory: {self.cwd}")
+            return
+        self.set_cwd(chat_id, self.resolve(arg))
+
+    def cmd_get(self, chat_id, arg):
+        if not arg:
+            self.tg.send(chat_id, "Usage: /get <path> (relative to the working directory or absolute)")
+            return
+        path = self.resolve(arg)
+        if not self.allowed_path(chat_id, path):
+            return
+        if not path.is_file():
+            self.tg.send(chat_id, f"Not a file: {path}")
+            return
+        size = path.stat().st_size
+        if size > UPLOAD_LIMIT:
+            self.tg.send(chat_id, f"{path.name} is {size / 1048576:.1f} MB; Telegram bots can send <= 50 MB.")
+            return
+        threading.Thread(target=lambda: self.tg.send_file(chat_id, path.name, path.read_bytes(), str(path)),
+                         daemon=True).start()
+
+    def cmd_projects(self, chat_id, _arg):
+        projects = self.projects()
+        lines = [f"{name}: {path}" for name, path in projects.items()] or ["(no bookmarks)"]
+        self.tg.send(chat_id, "Projects:\n" + "\n".join(lines) +
+                     "\n\n/project <name> to switch, /project add <name> <path> to save.",
+                     grid(projects, "proj:"))
+
+    def cmd_project(self, chat_id, arg):
+        if not arg:
+            self.cmd_projects(chat_id, "")
+            return
+        first, _, rest = arg.partition(" ")
+        if first.lower() != "add":
+            self.switch_project(chat_id, arg)
+            return
+        name, _, path = rest.strip().partition(" ")
+        if not NAME_RE.match(name) or not path.strip():
+            self.tg.send(chat_id, "Usage: /project add <name> <path> (name: letters, digits, . _ -, max 40)")
+            return
+        target = self.resolve(path)
+        if not self.allowed_path(chat_id, target):
+            return
+        if not target.is_dir():
+            self.tg.send(chat_id, f"Not a directory: {target}")
+            return
+        projects = self.projects()
+        projects[name] = str(target)
+        save_projects(projects, self.projects_file)
+        self.tg.send(chat_id, f"Saved bookmark {name} -> {target}")
+
+    def switch_project(self, chat_id, name: str) -> None:
+        path = self.projects().get(name.strip())
+        if not path:
+            self.tg.send(chat_id, f"Unknown project {name!r}. Send /projects.")
+            return
+        self.set_cwd(chat_id, Path(path).resolve(), f"Project {name}\n")
+
+    # ---- execution
+
+    def progress_loop(self, chat_id, message_id, state, started: float, stop: threading.Event) -> None:
+        """Edit the status message every PROGRESS_INTERVAL seconds until stopped."""
+        wait = PROGRESS_INTERVAL
+        while not stop.wait(wait):
+            wait = PROGRESS_INTERVAL
+            text = (f"Running on {self.backend}... {int(time.time() - started)}s"
+                    f" | queued: {self.queue.qsize()}\n\n{snippet(state.latest)}")
+            try:
+                self.tg.edit(chat_id, message_id, text, CANCEL_KB)
+            except TelegramError as e:
+                wait = max(PROGRESS_INTERVAL, e.retry_after or 0)  # back off on 429
+            except Exception:
+                log.debug("progress edit failed", exc_info=True)
+
+    def on_timeout(self, proc) -> None:
+        self.kill_reason = "timeout"
+        kill_tree(proc)
+
+    def run_prompt(self, chat_id: int, prompt: str) -> None:
+        """Run the prompt in the selected CLI with live progress, then reply with its output."""
+        started = time.time()
+        status = "error"
+        stop = threading.Event()
+        status_msg = None
+        self.kill_reason = None
+        backend = self.backend
+        spec = self.backends[backend]
+        try:
+            argv, stdin_text = build_command(spec, prompt, self.continue_session)
+            log.info("Running %s in %s (continue=%s)", backend, self.cwd, self.continue_session)
+            status_msg = self.tg.send(chat_id, f"Running on {backend}...", CANCEL_KB)
+            proc = subprocess.Popen(
+                argv, cwd=self.cwd, text=True, encoding="utf-8", errors="replace",
+                stdin=subprocess.PIPE if stdin_text is not None else subprocess.DEVNULL,
+                stdout=subprocess.PIPE, stderr=subprocess.STDOUT, **popen_kwargs(),
+            )
+            with self.lock:
+                self.proc = proc
+            timer = threading.Timer(self.cfg["timeout"], self.on_timeout, args=(proc,))
+            timer.daemon = True
+            timer.start()
+            state = make_parser(spec["output_parser"])
+            if status_msg:
+                threading.Thread(target=self.progress_loop, daemon=True,
+                                 args=(chat_id, status_msg["message_id"], state, started, stop)).start()
+            if stdin_text is not None:
+                try:
+                    proc.stdin.write(stdin_text)
+                    proc.stdin.close()
+                except OSError:
+                    log.warning("could not write prompt to stdin", exc_info=True)
+            for line in proc.stdout:
+                state.feed(line)
+            proc.wait()
+            timer.cancel()
+            output = state.final_text()
+            if self.kill_reason == "timeout":
+                status = "timeout"
+                output = f"[Timed out after {self.cfg['timeout']}s]\n\n{output}"
+            elif self.kill_reason == "cancelled":
+                status = "cancelled"
+            else:
+                status = f"exit {proc.returncode}"
+                if proc.returncode == 0 and not state.is_error:
+                    self.continue_session = bool(spec["continue_args"])
+                elif not output:
+                    output = "[Process ended with no output - failed]"
+            self.reply(chat_id, backend, output or "(no output)", status)
+        except ValueError as e:
+            self.tg.send(chat_id, str(e))
+        except FileNotFoundError:
+            self.tg.send(chat_id, f"'{spec['command']}' not found on PATH. Install it or pick another /backend.")
+        except Exception as e:
+            log.exception("run_prompt failed")
+            self.tg.send(chat_id, f"Error: {e}")
+        finally:
+            stop.set()
+            elapsed = int(time.time() - started)
+            if status_msg:
+                try:
+                    self.tg.edit(chat_id, status_msg["message_id"], f"Finished on {backend}: {status} ({elapsed}s)")
+                except Exception:
+                    log.debug("final status edit failed", exc_info=True)
+            self.last_run = (f"{time.strftime('%Y-%m-%d %H:%M:%S')} | {backend} | "
+                             f"{status} | {elapsed}s | {prompt[:60]!r}")
+            log.info("Finished: %s", self.last_run)
+            with self.lock:
+                self.proc = None
+
+    def reply(self, chat_id: int, backend: str, output: str, status: str) -> None:
+        """Send output as messages, or summary + document if very long."""
+        header = f"[{backend} | {status}]\n"
+        if len(output) <= DOC_THRESHOLD:
+            self.tg.send(chat_id, header + output, ACTIONS_KB)
+            return
+        summary = output[:3000].rsplit("\n", 1)[0]
+        self.tg.send(chat_id, f"{header}Output is {len(output)} chars; full text attached.\n\n"
+                              f"{summary}\n...", ACTIONS_KB)
+        name = f"output-{time.strftime('%Y%m%d-%H%M%S')}.md"
+        self.tg.send_file(chat_id, name, output.encode("utf-8"), caption=f"Full {backend} output")
+
+    # ---- polling
+
+    def poll_forever(self) -> None:
+        """Long-poll getUpdates with offset tracking."""
+        me = self.tg.call("getMe")
+        self.projects()  # create projects.json on first run
+        threading.Thread(target=self.worker, daemon=True).start()
+        log.info("Bridge started as @%s; backend=%s cwd=%s", me.get("username"), self.backend, self.cwd)
+        if self.pairing_active():
+            log.info("Pairing mode: send /pair <code> to @%s from your Telegram account", me.get("username"))
+        offset = None
+        while True:
+            try:
+                params = {"timeout": 30, "allowed_updates": ["message", "callback_query"]}
+                if offset is not None:
+                    params["offset"] = offset
+                updates = self.tg.call("getUpdates", timeout=45, **params)
+            except (urllib.error.URLError, TimeoutError, ConnectionError, RuntimeError) as e:
+                log.warning("getUpdates failed: %s; retrying in 5s", e)
+                time.sleep(5)
+                continue
+            for upd in updates:
+                offset = upd["update_id"] + 1
+                try:
+                    if upd.get("message"):
+                        self.handle(upd["message"])
+                    elif upd.get("callback_query"):
+                        self.handle_callback(upd["callback_query"])
+                except Exception:
+                    log.exception("handle failed")
+
+
+# --------------------------------------------------------------------------- entry
+
+def self_test() -> None:
+    """Quick offline checks of the installed package (the full suite lives in tests/)."""
+    backends = parse_backends(json.loads(BUNDLED_BACKENDS.read_text(encoding="utf-8")))
+    assert {"claude", "agy", "gemini", "codex", "aider", "ollama"} <= set(backends)
+    chunks = chunk_text("a" * 10000)
+    assert all(len(c) <= MSG_LIMIT for c in chunks) and "".join(chunks) == "a" * 10000
+    s = StreamState()
+    s.feed(json.dumps({"type": "result", "subtype": "success", "result": "Done!"}))
+    assert s.final_text() == "Done!" and not s.is_error
+    root = Path.cwd().resolve()
+    assert within_roots(root / "x", [root]) and not within_roots(root.parent, [root])
+    assert verify_pairing_code("ab12", "AB12") and not verify_pairing_code("x", "")
+    argv, stdin_text = build_command(backends["claude"], "hi", continue_session=True)
+    assert "--continue" in argv and "hi" not in argv and stdin_text == "hi"
+    print("self-test OK")
+
+
+def run(home: Path) -> None:
+    """Load .env (real env vars win), validate config and poll forever."""
+    if not home.is_dir():
+        sys.exit(f"Home folder does not exist: {home}")
+    logging.basicConfig(
+        level=logging.INFO,
+        format="%(asctime)s %(levelname)s %(message)s",
+        handlers=[logging.FileHandler(home / "bridge.log", encoding="utf-8"), logging.StreamHandler()],
+    )
+    for k, v in load_env_file(home / ".env").items():
+        os.environ.setdefault(k, v)
+    try:
+        backends = load_backends(home)
+        cfg = parse_config(os.environ, backends, home)
+    except ValueError as e:
+        sys.exit(str(e))
+    Bridge(cfg, backends).poll_forever()

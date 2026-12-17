@@ -1,0 +1,23 @@
+# systemd user unit. Assumes the repo is cloned to ~/telegram-ai-bridge - adjust paths if not.
+#   mkdir -p ~/.config/systemd/user
+#   cp scripts/telegram-ai-bridge.service ~/.config/systemd/user/
+#   systemctl --user daemon-reload && systemctl --user enable --now telegram-ai-bridge
+#   loginctl enable-linger "$USER"     # keep running when logged out
+#   journalctl --user -u telegram-ai-bridge -f
+[Unit]
+Description=Telegram -> AI CLI bridge
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+WorkingDirectory=%h/telegram-ai-bridge
+Environment=PYTHONPATH=%h/telegram-ai-bridge/src
+# AI CLIs usually live in ~/.local/bin or an npm prefix; add yours here
+Environment=PATH=%h/.local/bin:%h/.npm-global/bin:/usr/local/bin:/usr/bin:/bin
+ExecStart=/usr/bin/env python3 -m telegram_ai_bridge --home %h/telegram-ai-bridge
+Restart=always
+RestartSec=10
+
+[Install]
+WantedBy=default.target

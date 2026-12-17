@@ -1,0 +1,35 @@
+[build-system]
+requires = ["setuptools>=77"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "telegram-ai-bridge"
+version = "0.1.0"
+description = "Drive desktop AI coding CLIs (Claude Code, Gemini, Codex, Aider, Ollama, ...) from Telegram."
+readme = "README.md"
+license = "MIT"
+license-files = ["LICENSE"]
+requires-python = ">=3.10"
+dependencies = []
+keywords = ["telegram", "bot", "ai", "cli", "claude", "gemini", "codex", "aider", "ollama"]
+classifiers = [
+    "Programming Language :: Python :: 3",
+    "Operating System :: OS Independent",
+    "Environment :: Console",
+    "Topic :: Software Development",
+]
+
+[project.optional-dependencies]
+voice = ["faster-whisper"]
+
+[project.scripts]
+telegram-ai-bridge = "telegram_ai_bridge.cli:main"
+
+[tool.setuptools]
+package-dir = { "" = "src" }
+
+[tool.setuptools.packages.find]
+where = ["src"]
+
+[tool.setuptools.package-data]
+telegram_ai_bridge = ["backends.json"]

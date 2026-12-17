@@ -1,0 +1,44 @@
+{
+  "agy": {
+    "command": "agy",
+    "args": ["-p", "{prompt}", "--output-format", "stream-json", "--mode", "accept-edits"],
+    "continue_args": ["--continue"],
+    "input_mode": "arg",
+    "output_parser": "stream-json"
+  },
+  "claude": {
+    "command": "claude",
+    "args": ["-p", "--output-format", "stream-json", "--verbose", "--permission-mode", "acceptEdits"],
+    "continue_args": ["--continue"],
+    "input_mode": "stdin",
+    "output_parser": "stream-json"
+  },
+  "gemini": {
+    "command": "gemini",
+    "args": ["-p", "{prompt}"],
+    "continue_args": [],
+    "input_mode": "arg",
+    "output_parser": "text"
+  },
+  "codex": {
+    "command": "codex",
+    "args": ["exec", "{prompt}"],
+    "continue_args": [],
+    "input_mode": "arg",
+    "output_parser": "text"
+  },
+  "aider": {
+    "command": "aider",
+    "args": ["--yes-always", "--message", "{prompt}"],
+    "continue_args": [],
+    "input_mode": "arg",
+    "output_parser": "text"
+  },
+  "ollama": {
+    "command": "ollama",
+    "args": ["run", "llama3.2"],
+    "continue_args": [],
+    "input_mode": "stdin",
+    "output_parser": "text"
+  }
+}

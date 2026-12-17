@@ -1,0 +1,35 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!--
+  macOS launchd agent. Replace __INSTALL_DIR__ with the absolute repo path, then:
+    sed "s#__INSTALL_DIR__#$PWD#g" scripts/com.telegram-ai-bridge.plist > ~/Library/LaunchAgents/com.telegram-ai-bridge.plist
+    launchctl load -w ~/Library/LaunchAgents/com.telegram-ai-bridge.plist
+  Stop/remove: launchctl unload -w ~/Library/LaunchAgents/com.telegram-ai-bridge.plist
+-->
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+  <key>Label</key>
+  <string>com.telegram-ai-bridge</string>
+  <key>ProgramArguments</key>
+  <array>
+    <string>/bin/bash</string>
+    <string>__INSTALL_DIR__/scripts/start-bridge.sh</string>
+  </array>
+  <key>WorkingDirectory</key>
+  <string>__INSTALL_DIR__</string>
+  <key>EnvironmentVariables</key>
+  <dict>
+    <!-- launchd starts with a minimal PATH; include where your AI CLIs and python3 live -->
+    <key>PATH</key>
+    <string>/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin</string>
+  </dict>
+  <key>RunAtLoad</key>
+  <true/>
+  <key>KeepAlive</key>
+  <true/>
+  <key>StandardOutPath</key>
+  <string>__INSTALL_DIR__/launchd.log</string>
+  <key>StandardErrorPath</key>
+  <string>__INSTALL_DIR__/launchd.log</string>
+</dict>
+</plist>
